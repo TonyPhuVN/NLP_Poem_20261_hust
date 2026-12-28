@@ -1,0 +1,24 @@
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Jupyter / Colab checkpoints
+.ipynb_checkpoints/
+
+# IDE settings
+.vscode/
+.idea/
+
+# Model weights, local VnCoreNLP jar & checkpoints (tránh đẩy file nặng lên GitHub)
+vncorenlp_model/
+checkpoints/
+phobert-final/
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# OS metadata
+.DS_Store
+Thumbs.db
