@@ -1,0 +1,87 @@
+{
+  "experiment_name": "PhoBERT Token Classification for Classical Vietnamese Poetry Lexical & Morphological BIO Tagging",
+  "base_model": "vinai/phobert-base",
+  "architecture": "RobertaForTokenClassification",
+  "tokenizer_class": "PhobertTokenizer (use_fast=False)",
+  "dataset": {
+    "file": "poems_40pct_word_bio_labeled.jsonl",
+    "total_poems": 79439,
+    "split_method": "GroupShuffleSplit by poem title (no data leakage)",
+    "train_poems": 58315,
+    "train_mapped_examples": 62130,
+    "validation_examples": 6477,
+    "test_examples": 10832
+  },
+  "label_list": [
+    "B-DON_HV",
+    "B-DON_TV",
+    "B-GHEP_HV",
+    "B-GHEP_TV",
+    "B-KHAC",
+    "B-LAY_HV",
+    "B-LAY_TV",
+    "I-GHEP_HV",
+    "I-GHEP_TV",
+    "I-LAY_HV",
+    "I-LAY_TV",
+    "O"
+  ],
+  "hyperparameters": {
+    "learning_rate": 2e-05,
+    "per_device_train_batch_size": 8,
+    "per_device_eval_batch_size": 8,
+    "num_train_epochs": 8,
+    "weight_decay": 0.01,
+    "warmup_ratio": 0.1,
+    "max_length": 256,
+    "fp16": true,
+    "early_stopping_patience": 2,
+    "seed": 42
+  },
+  "drive_artifacts": {
+    "project_folder_id": "1b4bqQAkLeuzYfHGrWPZDyfKkAtvOMQuy",
+    "phobert_final_folder_id": "1eCfl5ULeVAk7eyHPBTNGt2voijU9TmYM",
+    "colab_drive_path": "/content/drive/MyDrive/phobert_tho/phobert-final",
+    "files": {
+      "config.json": "1H0jcpRvt797kR0eCS4gOATrXqRrKf2CX",
+      "label_list.json": "1HqSbzYP3Ls346ezekFUfIAwWMlX6n9fh",
+      "tokenizer_config.json": "1jpDOPF7IViJiSvNdyXVsOL8vKk2qmyLx",
+      "added_tokens.json": "15ZMfwzOFOVBAH9golbNt_fuI5aOeOSdB",
+      "vocab.txt": "1OPgoak2v25jEDRyzxX4ZkekW17bflcxM",
+      "bpe.codes": "1JkKdCYktGsgaChjLEFrIhSA4DpOBlXGV",
+      "model.safetensors": "1rAkqc_nhiCPWT6SbDQw6poWAtHe--lEI"
+    }
+  },
+  "final_metrics": {
+    "train": {
+      "train_loss": 0.02262732953693318,
+      "train_runtime_sec": 7210.3757,
+      "epochs_completed": 8.0,
+      "best_checkpoint": "checkpoint-62136"
+    },
+    "validation": {
+      "eval_loss": 0.0005640355520881712,
+      "precision": 0.9998646010809347,
+      "recall": 0.9993684519177635,
+      "f1": 0.9996164649347427,
+      "accuracy": 0.9998184482701025
+    },
+    "test": {
+      "eval_loss": 0.0007180044194683433,
+      "precision": 0.9998916403951063,
+      "recall": 0.9994212257828683,
+      "f1": 0.9996563777474969,
+      "accuracy": 0.9998295026522777
+    }
+  },
+  "epoch_history": [
+    {"epoch": 1.0, "step": 7767, "eval_loss": 0.00499163, "precision": 0.99719730, "recall": 0.99712420, "f1": 0.99716075, "accuracy": 0.99880612},
+    {"epoch": 2.0, "step": 15534, "eval_loss": 0.00140513, "precision": 0.99940205, "recall": 0.99900757, "f1": 0.99920477, "accuracy": 0.99965142},
+    {"epoch": 3.0, "step": 23301, "eval_loss": 0.00096370, "precision": 0.99966716, "recall": 0.99921056, "f1": 0.99943881, "accuracy": 0.99973276},
+    {"epoch": 4.0, "step": 31068, "eval_loss": 0.00064063, "precision": 0.99979126, "recall": 0.99931206, "f1": 0.99955161, "accuracy": 0.99979085},
+    {"epoch": 5.0, "step": 38835, "eval_loss": 0.00065344, "precision": 0.99979127, "recall": 0.99932334, "f1": 0.99955725, "accuracy": 0.99978795},
+    {"epoch": 6.0, "step": 46602, "eval_loss": 0.00064486, "precision": 0.99981382, "recall": 0.99930079, "f1": 0.99955724, "accuracy": 0.99980392},
+    {"epoch": 7.0, "step": 54369, "eval_loss": 0.00057531, "precision": 0.99984768, "recall": 0.99936845, "f1": 0.99960801, "accuracy": 0.99981700},
+    {"epoch": 8.0, "step": 62136, "eval_loss": 0.00056404, "precision": 0.99986460, "recall": 0.99936845, "f1": 0.99961646, "accuracy": 0.99981845}
+  ]
+}

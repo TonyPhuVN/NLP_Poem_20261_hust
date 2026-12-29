@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Module 3 & 4: Mask-Filling (CharPoet Pre-Masking + Violation-Driven BERT/PhoBERT MLM Polishing)
-và Prefix-Trie (DFSA) Constrained Decoding + Beam Reranking cho các mô hình GPT sinh thơ
-Thất Ngôn Bát Cú Đường Luật.
-
-Thiết kế tương thích trực tiếp với HuggingFace `transformers` (GPT-2 tiếng Việt, PhoGPT, Qwen2.5,
-Vistral, Llama, mBERT, PhoBERT...) trên cả Google Colab lẫn máy cục bộ.
+Module 3, 4 & 5:
+- Mask-Filling (Pre-Masking + Hậu kiểm sửa lỗi cục bộ bằng `vinai/phobert-base` Masked LM)
+- Fine-tuning `vinai/PhoGPT-4B-Chat` bằng QLoRA (4-bit PEFT) trực tiếp trên tập thơ Đường luật
+  đã gán nhãn BIO `poems_40pct_word_bio_labeled.jsonl` (79.439 bài thơ từ `phobert_tho`).
+- Prefix-Trie (DFSA) Constrained Decoding + Beam Reranking (kết hợp POS + 12 nhãn PhoBERT BIO
+  Đơn/Ghép/Láy × Hán-Việt/Thuần Việt) để sinh thơ Thất Ngôn Bát Cú Đường Luật đúng luật 100%.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
+import os
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -31,24 +35,21 @@ from duong_luat_features_and_rules import (
 
 
 # ==============================================================================
-# PHẦN 3: MASK-FILLING MODULE
-# - 3A: Gắn mặt nạ sẵn toàn bài / từng câu (Pre-Masking kiểu CharPoet cho GPT)
-# - 3B: Phát hiện vị trí sai luật -> Gắn [MASK] cục bộ -> Điền khuyết có ràng buộc
-#       bằng Masked Language Model (PhoBERT / mBERT MLM + Constraint Filtering)
+# PHẦN 3: MASK-FILLING MODULE (PHÁT HIỆN LỖI & SỬA CỤC BỘ BẰNG PHOBERT MLM)
 # ==============================================================================
 
 def mask_violating_positions(
     cau: str,
     rule_engine: DuongLuatRuleEngine,
     line_idx: int,
-    mask_token: str = "[MASK]",
+    mask_token: str = "<mask>",
     check_parallel_pos: bool = False,
     use_word_segmentation_underscore: bool = False,
 ) -> dict[str, Any]:
     """
     Kiểm tra 1 câu 7 chữ ứng viên ở vị trí `line_idx` (1..8).
-    Chỉ thay đúng những tiếng vi phạm luật (sai B/T, lệch vần, trùng chữ vần, sai đối POS/Từ láy)
-    bằng `mask_token`, giữ nguyên các tiếng đã hợp lệ để sửa cục bộ.
+    Chỉ thay đúng những tiếng vi phạm luật (sai B/T, lệch vần, lạc vận, trùng chữ vần)
+    bằng `mask_token`, giữ nguyên các tiếng đã hợp lệ.
     """
     val = rule_engine.validate_line(
         line_idx=line_idx,
@@ -66,7 +67,6 @@ def mask_violating_positions(
             masked_tokens.append(mask_token)
         else:
             tok_str = orig_tokens[idx_0] if idx_0 < len(orig_tokens) else feat.tieng
-            # Hỗ trợ nối '_' cho các từ ghép không bị mask khi dùng PhoBERT MLM
             if (
                 use_word_segmentation_underscore
                 and feat.word_bio == "I"
@@ -90,16 +90,14 @@ def mask_violating_positions(
 
 class MaskedLMConstraintFiller:
     """
-    Điền lại các vị trí `[MASK]` / `<mask>` trong câu thơ 7 chữ bằng mô hình Masked LM
-    (vd: `vinai/phobert-base-v2` hoặc `bert-base-multilingual-cased`), kết hợp bộ lọc
-    ràng buộc luật thơ Đường luật (Bằng/Trắc, Vần, Cấm trùng vần, Đối POS & Từ láy).
-
-    Hỗ trợ điền nhiều vị trí `[MASK]` theo thứ tự độ tự tin cao nhất trước (Iterative MLM Filling).
+    Điền lại các vị trí `<mask>` / `[MASK]` bằng mô hình Masked LM (`vinai/phobert-base`
+    hoặc `vinai/phobert-base-v2`), kết hợp bộ lọc ràng buộc luật Đường luật (Bằng/Trắc, Vần,
+    Không trùng vần, ưu tiên khớp POS & Từ láy).
     """
 
     def __init__(
         self,
-        model_name_or_path: str = "vinai/phobert-base-v2",
+        model_name_or_path: str = "vinai/phobert-base",
         extractor: Optional[PoetryFeatureExtractor] = None,
         device: Optional[str] = None,
         top_k_candidates: int = 300,
@@ -108,12 +106,14 @@ class MaskedLMConstraintFiller:
 
         self.model_name = model_name_or_path
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+        use_fast = "phobert" not in model_name_or_path.lower() and not os.path.exists(
+            os.path.join(model_name_or_path, "bpe.codes")
+        )
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=use_fast)
         self.model = AutoModelForMaskedLM.from_pretrained(model_name_or_path).to(self.device)
         self.model.eval()
         self.extractor = extractor or PoetryFeatureExtractor(use_vncorenlp=False)
         self.top_k = top_k_candidates
-        self.is_phobert = "phobert" in model_name_or_path.lower()
 
         if self.tokenizer.mask_token is None:
             raise ValueError(f"Tokenizer '{model_name_or_path}' không hỗ trợ mask_token cho MLM.")
@@ -121,14 +121,10 @@ class MaskedLMConstraintFiller:
         self.mask_token_id: int = self.tokenizer.mask_token_id
 
     def _clean_candidate_token(self, token_id: int) -> Optional[str]:
-        """Lọc chỉ giữ lại token biểu diễn đúng 1 âm tiết tiếng Việt hoàn chỉnh."""
         if token_id in self.tokenizer.all_special_ids:
             return None
         raw_tok = self.tokenizer.convert_ids_to_tokens(token_id)
-        if not raw_tok:
-            return None
-        # Loại bỏ các mảnh subword lẻ (WordPiece '##' của BERT hoặc BPE '@@' của PhoBERT) và từ đa âm tiết '_'
-        if raw_tok.startswith("##") or raw_tok.endswith("@@") or "_" in raw_tok:
+        if not raw_tok or raw_tok.startswith("##") or raw_tok.endswith("@@") or "_" in raw_tok:
             return None
         decoded = self.tokenizer.decode([token_id], clean_up_tokenization_spaces=True).strip()
         parts = tach_tieng(decoded)
@@ -146,11 +142,6 @@ class MaskedLMConstraintFiller:
         line_idx: int,
         check_parallel_pos: bool = False,
     ) -> dict[str, Any]:
-        """
-        Kiểm tra câu thơ `cau` ở vị trí `line_idx`; nếu có tiếng vi phạm luật cứng (sai B/T, lệch vần,
-        lạc vận, trùng chữ vần; hoặc sai đối nếu bật `check_parallel_pos=True`) thì tự động gắn `[MASK]`
-        và điền lại tuần tự bằng MLM + Constraint Filtering (vẫn ưu tiên khớp POS & Từ láy khi chọn từ).
-        """
         info = mask_violating_positions(
             cau=cau,
             rule_engine=rule_engine,
@@ -170,18 +161,18 @@ class MaskedLMConstraintFiller:
 
         constraints: list[SlotConstraint] = info["constraints"]
         current_words = tach_tieng_giu_hoa(cau)
-        remaining_slots = list(info["violating_indices"])  # 1-based indices
+        remaining_slots = list(info["violating_indices"])
         masked_template = info["masked_line"]
         repaired_positions: dict[int, dict[str, Any]] = {}
 
         while remaining_slots:
-            # Dựng chuỗi câu hiện tại với mask_token ở các vị trí chưa điền
             display_tokens = [
                 self.mask_token if (idx + 1) in remaining_slots else current_words[idx]
                 for idx in range(7)
             ]
             masked_text = " ".join(display_tokens)
-            encoded = self.tokenizer(masked_text, return_tensors="pt").to(self.device)
+            encoded = self.tokenizer(masked_text, return_tensors="pt")
+            encoded = {k: v.to(self.device) for k, v in encoded.items() if k in ("input_ids", "attention_mask")}
             input_ids = encoded["input_ids"][0]
             mask_tensor_positions = (input_ids == self.mask_token_id).nonzero(as_tuple=True)[0].tolist()
 
@@ -189,10 +180,10 @@ class MaskedLMConstraintFiller:
                 break
 
             with torch.no_grad():
-                logits = self.model(**encoded).logits[0]  # [seq_len, vocab_size]
+                logits = self.model(**encoded).logits[0]
                 probs = torch.softmax(logits, dim=-1)
 
-            best_choice: Optional[tuple[float, int, str]] = None  # (score, slot_1based, chosen_syl)
+            best_choice: Optional[tuple[float, int, str]] = None
 
             for slot_1based, seq_pos in zip(remaining_slots, mask_tensor_positions):
                 rule = constraints[slot_1based - 1]
@@ -202,15 +193,10 @@ class MaskedLMConstraintFiller:
                 slot_best: Optional[tuple[float, str]] = None
                 for p_val, tid in zip(top_probs.cpu().tolist(), top_ids.cpu().tolist()):
                     cand_syl = self._clean_candidate_token(tid)
-                    if cand_syl is None:
-                        continue
-                    # 1. Ràng buộc cứng: Bằng/Trắc, Vần, Không lạc vận, Không trùng chữ vần
-                    if rule.check_syllable(cand_syl):
+                    if cand_syl is None or rule.check_syllable(cand_syl):
                         continue
 
                     score = float(p_val)
-
-                    # 2. Ưu tiên khớp Từ láy với tiếng liền kề (nếu vị trí thuộc cặp đối Từ láy ở Câu 4 / 6)
                     if rule.require_tu_lay:
                         matched_redup = False
                         if slot_1based > 1 and (slot_1based - 1) not in remaining_slots:
@@ -222,7 +208,6 @@ class MaskedLMConstraintFiller:
                         if matched_redup:
                             score *= 2.5
 
-                    # 3. Ưu tiên khớp POS đối xứng (nếu ở Câu 4 / 6)
                     if rule.pos != "ANY":
                         trial_words = list(current_words)
                         trial_words[slot_1based - 1] = cand_syl
@@ -234,7 +219,6 @@ class MaskedLMConstraintFiller:
                     slot_best = (score, cand_syl)
                     break
 
-                # Fallback nới lỏng kiểm tra POS nếu top_k quá chặt, vẫn giữ cứng 100% Bằng/Trắc + Vần
                 if slot_best is None:
                     for p_val, tid in zip(top_probs.cpu().tolist(), top_ids.cpu().tolist()):
                         cand_syl = self._clean_candidate_token(tid)
@@ -278,14 +262,369 @@ class MaskedLMConstraintFiller:
 
 
 # ==============================================================================
-# PHẦN 4: PREFIX-TRIE (DFSA) CONSTRAINED DECODING CHO MÔ HÌNH GPT
-# - Tương thích cả Byte-Level BPE (GPT-2, PhoGPT, Qwen2.5, Llama-3) và SentencePiece (Vistral, Llama-2)
-# - Hỗ trợ cả Prefix-Trie đa subword lẫn Static 1-Step Hard Masking (`max_tokens_per_syllable=1`)
-# - Kết hợp Beam Search + Reranking theo POS / Biên từ / Từ láy ở Câu 4 và Câu 6
+# PHẦN 4: NẠP & FINE-TUNE `vinai/PhoGPT-4B-Chat` BẰNG QLORA (4-BIT PEFT)
+#         TRÊN TẬP THƠ ĐƯỜNG LUẬT CÓ GẮN PRE-MASK TỪ `phobert_tho`
+# ==============================================================================
+
+def _detect_lora_target_modules(model: Any) -> list[str]:
+    """Tự động phát hiện các lớp Linear chuẩn cho LoRA trên kiến trúc MPT (PhoGPT), Llama/Qwen hoặc GPT-2."""
+    module_names = {name.split(".")[-1] for name, _ in model.named_modules()}
+    # 1. Kiến trúc MPT của vinai/PhoGPT-4B-Chat
+    mpt_targets = [m for m in ("Wqkv", "out_proj", "up_proj", "down_proj") if m in module_names]
+    if "Wqkv" in mpt_targets:
+        return mpt_targets
+    # 2. Kiến trúc Llama / Mistral / Qwen
+    llama_targets = [
+        m for m in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+        if m in module_names
+    ]
+    if llama_targets:
+        return llama_targets
+    # 3. Kiến trúc GPT-2
+    gpt2_targets = [m for m in ("c_attn", "c_proj", "c_fc") if m in module_names]
+    if gpt2_targets:
+        return gpt2_targets
+    return ["Wqkv", "out_proj"]
+
+
+def load_phogpt_chat_model(
+    model_id: str = "vinai/PhoGPT-4B-Chat",
+    lora_adapter_dir: Optional[str] = None,
+    load_in_4bit: bool = True,
+    for_training: bool = False,
+) -> tuple[Any, Any]:
+    """
+    Nạp `vinai/PhoGPT-4B-Chat` (kiến trúc `MPTForCausalLM` với `trust_remote_code=True`)
+    tối ưu cho Google Colab T4 GPU (4-bit NF4 Quantization):
+    - Ép `attn_impl = "torch"` để tránh lỗi thiếu Triton FlashAttention trên T4.
+    - Tự động ghép nối trọng số LoRA đã fine-tune từ `lora_adapter_dir` (nếu có).
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"
+
+    config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    if hasattr(config, "attn_config") and isinstance(config.attn_config, dict):
+        config.attn_config["attn_impl"] = "torch"
+    if for_training and hasattr(config, "use_cache"):
+        config.use_cache = False
+
+    has_cuda = torch.cuda.is_available()
+    model_kwargs: dict[str, Any] = {
+        "config": config,
+        "trust_remote_code": True,
+    }
+
+    if has_cuda and load_in_4bit:
+        from transformers import BitsAndBytesConfig
+
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+        model_kwargs["device_map"] = "auto"
+    elif has_cuda:
+        model_kwargs["torch_dtype"] = torch.float16
+        model_kwargs["device_map"] = "auto"
+    else:
+        model_kwargs["torch_dtype"] = torch.float32
+
+    model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+
+    if lora_adapter_dir and os.path.exists(os.path.join(lora_adapter_dir, "adapter_config.json")):
+        from peft import PeftModel
+
+        print(f">>> Đang nạp trọng số LoRA đã fine-tune của PhoGPT-Chat tại: {lora_adapter_dir}")
+        model = PeftModel.from_pretrained(model, lora_adapter_dir, is_trainable=for_training)
+
+    if not for_training:
+        model.eval()
+    return model, tokenizer
+
+
+def build_phogpt_sft_examples_from_jsonl(
+    jsonl_path: str,
+    max_poems: int = 1200,
+    mask_level: int = 3,
+    chat_format: str = "phogpt",
+    fast_extractor: Optional[PoetryFeatureExtractor] = None,
+) -> list[dict[str, str]]:
+    """
+    Trích lọc các bài thơ Thất ngôn bát cú (8 câu × 7 chữ) từ tập `poems_40pct_word_bio_labeled.jsonl`
+    trên Google Drive của nhóm (79.439 bài thơ), tận dụng sẵn 12 nhãn `bio_labels` (`DON_HV`, `GHEP_HV`,
+    `LAY_TV`...) + `DuongLuatRuleEngine` để sinh cặp dữ liệu huấn luyện có điều kiện mặt nạ
+    (`prompt` -> `completion`) theo đúng chuẩn `### Câu hỏi: ... ### Trả lời:` của `PhoGPT-4B-Chat`.
+    """
+    if not os.path.exists(jsonl_path):
+        raise FileNotFoundError(f"Không tìm thấy file dữ liệu thơ: {jsonl_path}")
+
+    # Dùng extractor nhẹ (tận dụng precomputed_bio_tags có sẵn trong JSONL để xử lý hàng nghìn bài trong vài giây)
+    helper_extractor = fast_extractor or PoetryFeatureExtractor(bio_model_dir=None, use_vncorenlp=False)
+    sft_rows: list[dict[str, str]] = []
+    poems_collected = 0
+
+    with open(jsonl_path, encoding="utf-8") as f:
+        for raw_line in f:
+            if poems_collected >= max_poems:
+                break
+            if not raw_line.strip():
+                continue
+            row = json.loads(raw_line)
+
+            spec_genre = str(row.get("specific_genre", "")).lower()
+            if spec_genre and "thất ngôn bát cú" not in spec_genre:
+                continue
+
+            content = str(row.get("content", ""))
+            raw_verses = [v.strip() for v in re.split(r"<\s*\n\s*>|\n", content) if v.strip()]
+            if len(raw_verses) != 8:
+                continue
+
+            verse_syllables = [tach_tieng(v) for v in raw_verses]
+            if any(len(s_list) != 7 for s_list in verse_syllables):
+                continue
+
+            flat_words = row.get("words", [])
+            flat_bios = row.get("bio_labels", [])
+            has_aligned_bio = len(flat_words) == 56 and len(flat_bios) == 56
+
+            clean_lines = [" ".join(s_list).capitalize() for s_list in verse_syllables]
+            topic = str(row.get("title", "")).strip() or "Thơ Đường luật cổ điển"
+
+            engine = DuongLuatRuleEngine(extractor=helper_extractor)
+            # Tiền kiểm câu 1 để lấy Luật chính và Vần chính trước khi dựng prompt cho Câu 1
+            first_bio = flat_bios[0:7] if has_aligned_bio else None
+            c1_preview = helper_extractor.extract(clean_lines[0], precomputed_bio_tags=first_bio)
+            engine.luat_chinh = c1_preview.syllables[1].bang_trac
+            engine.nhap_van_cau_1 = c1_preview.syllables[6].bang_trac == "B"
+            engine.target_van = c1_preview.van_cuoi if engine.nhap_van_cau_1 else None
+
+            valid_poem = True
+            poem_pairs: list[dict[str, str]] = []
+            for line_idx in range(1, 9):
+                line_text = clean_lines[line_idx - 1]
+                line_bio = flat_bios[(line_idx - 1) * 7 : line_idx * 7] if has_aligned_bio else None
+                prompt_str = engine.build_gpt_masked_prompt(
+                    topic=topic,
+                    target_line_idx=line_idx,
+                    mask_level=mask_level,
+                    chat_format=chat_format,
+                )
+                poem_pairs.append(
+                    {
+                        "title": topic,
+                        "line_idx": str(line_idx),
+                        "prompt": prompt_str,
+                        "completion": line_text + "\n",
+                    }
+                )
+                try:
+                    engine.register_line(line_idx, line_text, precomputed_bio_tags=line_bio)
+                except ValueError:
+                    valid_poem = False
+                    break
+
+            if valid_poem:
+                sft_rows.extend(poem_pairs)
+                poems_collected += 1
+
+    return sft_rows
+
+
+def finetune_phogpt_chat_qlora(
+    jsonl_path: str,
+    output_adapter_dir: str = "/content/drive/MyDrive/phobert_tho/phogpt-4b-chat-lora-tho",
+    model_id: str = "vinai/PhoGPT-4B-Chat",
+    max_poems: int = 1000,
+    num_train_epochs: float = 1.0,
+    max_steps: int = 400,
+    per_device_train_batch_size: int = 2,
+    gradient_accumulation_steps: int = 4,
+    learning_rate: float = 2e-4,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    max_seq_length: int = 384,
+) -> dict[str, Any]:
+    """
+    Fine-tune `vinai/PhoGPT-4B-Chat` bằng QLoRA (4-bit NF4 + PEFT LoRA trên các lớp `Wqkv`, `out_proj`,
+    `up_proj`, `down_proj` của kiến trúc MPT) với cơ chế **Response-Only Loss Masking** (gán `-100`
+    cho toàn bộ phần `### Câu hỏi: ... ### Trả lời:\n` để mô hình tập trung học điền đúng 7 chữ thơ
+    theo Khung Pre-Mask).
+    """
+    from datasets import Dataset
+    from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+    from sklearn.model_selection import GroupShuffleSplit
+    from transformers import Trainer, TrainingArguments
+
+    print(f">>> Đang trích xuất dữ liệu SFT Thất ngôn bát cú có gắn Pre-Mask từ: {jsonl_path}")
+    sft_examples = build_phogpt_sft_examples_from_jsonl(
+        jsonl_path=jsonl_path,
+        max_poems=max_poems,
+        mask_level=3,
+        chat_format="phogpt",
+    )
+    if len(sft_examples) < 16:
+        raise ValueError(f"Số mẫu SFT trích được quá ít ({len(sft_examples)} mẫu). Hãy kiểm tra file JSONL.")
+
+    print(f">>> Đã tạo {len(sft_examples):,} mẫu câu thơ có gắn Pre-Mask (tương ứng ~{len(sft_examples)//8:,} bài thơ).")
+
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.1, random_state=42)
+    train_idx, val_idx = next(splitter.split(sft_examples, groups=[x["title"] for x in sft_examples]))
+    train_raw = [sft_examples[i] for i in train_idx]
+    val_raw = [sft_examples[i] for i in val_idx]
+
+    model, tokenizer = load_phogpt_chat_model(
+        model_id=model_id,
+        lora_adapter_dir=None,
+        load_in_4bit=torch.cuda.is_available(),
+        for_training=True,
+    )
+
+    supports_gc = bool(getattr(model, "supports_gradient_checkpointing", False))
+    if torch.cuda.is_available():
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=supports_gc)
+
+    target_modules = _detect_lora_target_modules(model)
+    print(f">>> Áp dụng LoRA trên các module của {model_id}: {target_modules}")
+
+    lora_cfg = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        target_modules=target_modules,
+        lora_dropout=0.05,
+        bias="none",
+        task_type=TaskType.CAUSAL_LM,
+    )
+    model = get_peft_model(model, lora_cfg)
+    model.print_trainable_parameters()
+
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos_id
+
+    def tokenize_sft_row(example: dict[str, str]) -> dict[str, list[int]]:
+        prompt_ids = tokenizer.encode(example["prompt"], add_special_tokens=False)
+        comp_ids = tokenizer.encode(example["completion"], add_special_tokens=False)
+        if eos_id is not None and (not comp_ids or comp_ids[-1] != eos_id):
+            comp_ids = comp_ids + [eos_id]
+
+        # Nếu chuỗi quá dài, cắt bớt phần đầu prompt để luôn giữ trọn khung Mask cuối prompt & câu thơ
+        if len(prompt_ids) + len(comp_ids) > max_seq_length:
+            keep_prompt = max(32, max_seq_length - len(comp_ids))
+            prompt_ids = prompt_ids[-keep_prompt:]
+
+        input_ids = prompt_ids + comp_ids
+        # Chỉ tính hàm mất mát (Cross-Entropy Loss) trên đúng phần câu thơ trả lời (completion)
+        labels = ([-100] * len(prompt_ids)) + list(comp_ids)
+        attention_mask = [1] * len(input_ids)
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
+
+    train_ds = Dataset.from_list(train_raw).map(
+        tokenize_sft_row,
+        remove_columns=list(train_raw[0].keys()),
+    )
+    val_ds = Dataset.from_list(val_raw).map(
+        tokenize_sft_row,
+        remove_columns=list(val_raw[0].keys()),
+    )
+
+    def collate_causal_lm(features: list[dict[str, list[int]]]) -> dict[str, torch.Tensor]:
+        """Pad động theo batch và TUYỆT ĐỐI không sinh `token_type_ids` (tránh TypeError trên MPT/PhoGPT)."""
+        max_len = max(len(f["input_ids"]) for f in features)
+        batch_input_ids, batch_attn, batch_labels = [], [], []
+        for f in features:
+            pad_len = max_len - len(f["input_ids"])
+            batch_input_ids.append(f["input_ids"] + [pad_id] * pad_len)
+            batch_attn.append(f["attention_mask"] + [0] * pad_len)
+            batch_labels.append(f["labels"] + [-100] * pad_len)
+        return {
+            "input_ids": torch.tensor(batch_input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(batch_attn, dtype=torch.long),
+            "labels": torch.tensor(batch_labels, dtype=torch.long),
+        }
+
+    ta_names = inspect.signature(TrainingArguments.__init__).parameters
+    ta_kwargs: dict[str, Any] = {
+        "output_dir": f"{output_adapter_dir}_checkpoints",
+        "per_device_train_batch_size": per_device_train_batch_size,
+        "per_device_eval_batch_size": per_device_train_batch_size,
+        "gradient_accumulation_steps": gradient_accumulation_steps,
+        "learning_rate": learning_rate,
+        "num_train_epochs": num_train_epochs,
+        "max_steps": max_steps,
+        "logging_steps": 20,
+        "save_strategy": "steps",
+        "save_steps": max(50, max_steps // 2),
+        "save_total_limit": 2,
+        "fp16": torch.cuda.is_available(),
+        "optim": "paged_adamw_8bit" if torch.cuda.is_available() else "adamw_torch",
+        "report_to": "none",
+        "remove_unused_columns": False,
+    }
+    if "eval_strategy" in ta_names:
+        ta_kwargs["eval_strategy"] = "steps"
+        ta_kwargs["eval_steps"] = max(50, max_steps // 2)
+    elif "evaluation_strategy" in ta_names:
+        ta_kwargs["evaluation_strategy"] = "steps"
+        ta_kwargs["eval_steps"] = max(50, max_steps // 2)
+    if "warmup_ratio" in ta_names:
+        ta_kwargs["warmup_ratio"] = 0.05
+
+    ta_kwargs = {k: v for k, v in ta_kwargs.items() if k in ta_names}
+    training_args = TrainingArguments(**ta_kwargs)
+
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        data_collator=collate_causal_lm,
+    )
+
+    train_out = trainer.train()
+    eval_out = trainer.evaluate()
+
+    os.makedirs(output_adapter_dir, exist_ok=True)
+    model.save_pretrained(output_adapter_dir)
+    tokenizer.save_pretrained(output_adapter_dir)
+
+    metrics_payload = {
+        "base_model": model_id,
+        "lora_target_modules": target_modules,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "num_sft_train_lines": len(train_ds),
+        "num_sft_val_lines": len(val_ds),
+        "train_metrics": train_out.metrics,
+        "eval_metrics": eval_out,
+    }
+    with open(os.path.join(output_adapter_dir, "phogpt_qlora_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(metrics_payload, f, ensure_ascii=False, indent=2)
+
+    model.eval()
+    print(f">>> Đã lưu trọng số LoRA của PhoGPT-Chat tại: {output_adapter_dir}")
+    return {
+        "model": model,
+        "tokenizer": tokenizer,
+        "adapter_dir": output_adapter_dir,
+        "metrics": metrics_payload,
+    }
+
+
+# ==============================================================================
+# PHẦN 5: PREFIX-TRIE (DFSA) CONSTRAINED DECODING CHO PHOGPT-CHAT & CÁC MÔ HÌNH GPT
 # ==============================================================================
 
 class TrieNode:
-    """Nút trạng thái trong cây tiền tố DFSA trên không gian `token_id` của GPT."""
+    """Nút trạng thái trong cây tiền tố DFSA trên không gian `token_id`."""
     __slots__ = ("children", "is_end")
 
     def __init__(self) -> None:
@@ -294,7 +633,7 @@ class TrieNode:
 
 
 class SyllableTrie:
-    """Cây tiền tố lưu tập các chuỗi subword `token_id` tạo thành âm tiết hợp lệ."""
+    """Cây tiền tố lưu các chuỗi subword `token_id` tạo thành âm tiết tiếng Việt hợp lệ."""
 
     def __init__(self) -> None:
         self.root = TrieNode()
@@ -316,11 +655,9 @@ class SyllableTrie:
 
 class SyllableTrieBank:
     """
-    Ngân hàng Prefix-Trie tiền xử lý theo chính Tokenizer của mô hình GPT:
-    - Dùng Contextual Anchor Tokenization (`"a\\n" + syl` cho tiếng đầu dòng và `"a " + syl` cho tiếng 2..7)
-      để tránh hoàn toàn lỗi lệch khoảng trắng `Ġ` / `▁` giữa BPE và SentencePiece.
-    - Nhóm sẵn các Trie cơ sở: `ANY`, `B`, `T` (cho cả đầu dòng `bos` và giữa dòng `mid`),
-      và hỗ trợ dựng nhanh Trie theo Vần (`get_rime_trie`) có loại trừ các chữ vần đã dùng (`forbidden_words`).
+    Ngân hàng Prefix-Trie tiền xử lý theo chính Tokenizer của `PhoGPT-4B-Chat` (hoặc bất kỳ LLM nào):
+    - Dùng Contextual Anchor Tokenization (`"a\\n" + syl` cho tiếng đầu dòng và `"a " + syl` cho tiếng 2..7).
+    - Hỗ trợ cả Prefix-Trie đa subword (`max_tokens_per_syllable=None`) lẫn Static 1-step Hard Masking (`=1`).
     """
 
     def __init__(
@@ -328,7 +665,7 @@ class SyllableTrieBank:
         tokenizer: Any,
         syllables: Optional[list[str]] = None,
         harvest_from_tokenizer: bool = True,
-        max_tokens_per_syllable: Optional[int] = None,  # None = Prefix-Trie đầy đủ; 1 = Static 1-step Hard Masking
+        max_tokens_per_syllable: Optional[int] = None,
         allow_capitalized_bos: bool = True,
     ):
         self.tokenizer = tokenizer
@@ -340,7 +677,6 @@ class SyllableTrieBank:
             base_syllables.update(self._harvest_valid_syllables_from_tokenizer())
         self.all_syllables: list[str] = sorted(base_syllables)
 
-        # Anchor xác định ranh giới token chính xác trong ngữ cảnh thực tế của câu thơ
         self._bos_anchor_ids: list[int] = self.tokenizer.encode("a\n", add_special_tokens=False)
         self._mid_anchor_ids: list[int] = self.tokenizer.encode("a", add_special_tokens=False)
         self.newline_token_id: int = self._detect_newline_token_id()
@@ -350,7 +686,6 @@ class SyllableTrieBank:
             else self.newline_token_id
         )
 
-        # Tiền xử lý ánh xạ âm tiết -> (bang_trac, van, bos_token_seqs, mid_token_seqs)
         self._bos_seqs: dict[str, list[list[int]]] = {}
         self._mid_seqs: dict[str, list[list[int]]] = {}
         self.by_tone: dict[str, list[str]] = {"ANY": [], "B": [], "T": []}
@@ -382,7 +717,6 @@ class SyllableTrieBank:
         }
 
     def _harvest_valid_syllables_from_tokenizer(self) -> set[str]:
-        """Quét bộ từ vựng của GPT tokenizer để gom thêm các âm tiết tiếng Việt chuẩn 1-token."""
         found: set[str] = set()
         try:
             vocab = self.tokenizer.get_vocab()
@@ -424,7 +758,6 @@ class SyllableTrieBank:
             else:
                 ids = self.tokenizer.encode(" " + word, add_special_tokens=False)
 
-        # Chặn không cho chuỗi token âm tiết chứa sẵn ký tự xuống dòng
         if self.newline_token_id in ids:
             return []
         if self.max_tokens_per_syllable is not None and len(ids) > self.max_tokens_per_syllable:
@@ -450,14 +783,12 @@ class SyllableTrieBank:
         return trie
 
     def get_slot_trie(self, constraint: SlotConstraint, bos: bool) -> SyllableTrie:
-        """Lấy Trie tương ứng với ràng buộc của 1 vị trí tiếng trong câu thơ."""
         bt = constraint.bang_trac if constraint.bang_trac in ("B", "T") else "ANY"
         if constraint.van:
             cands = self.by_rime_and_tone.get((constraint.van, bt), [])
             trie = self._build_trie(cands, bos=bos, forbidden_words=constraint.forbidden_words)
             if trie.num_sequences > 0:
                 return trie
-            # Nếu tập vần bị rỗng do forbidden_words quá hẹp, bỏ lọc forbidden_words để tránh bế tắc
             trie = self._build_trie(cands, bos=bos)
             if trie.num_sequences > 0:
                 return trie
@@ -475,10 +806,6 @@ class SyllableTrieBank:
         return self.tries_bos[bt] if bos else self.tries_mid[bt]
 
     def single_token_coverage_report(self) -> dict[str, Any]:
-        """
-        Thống kê tỷ lệ âm tiết tiếng Việt được mã hóa bằng đúng 1 token trên Tokenizer hiện tại
-        (hỗ trợ trực tiếp thí nghiệm so sánh Static 1-step Hard Masking vs. Prefix-Trie trong báo cáo).
-        """
         total = len(self._mid_seqs)
         one_tok = sum(1 for seqs in self._mid_seqs.values() if any(len(s) == 1 for s in seqs))
         two_tok = sum(1 for seqs in self._mid_seqs.values() if any(len(s) <= 2 for s in seqs))
@@ -492,11 +819,8 @@ class SyllableTrieBank:
 
 class DuongLuatTrieLogitsProcessor(LogitsProcessor):
     """
-    HuggingFace `LogitsProcessor` thực thi Constrained Decoding theo thời gian thực cho 1 câu thơ 7 chữ:
-    - Theo dõi trạng thái `(vị trí tiếng 1..7, nút Trie hiện tại)` trên chuỗi token vừa sinh sau prompt.
-    - Gán `logit = -inf` cho mọi token vi phạm số chữ, sai Bằng/Trắc, sai Vần hoặc trùng chữ vần.
-    - Ngay khi hoàn thành âm tiết thứ 7 (`syl_pos == 7` và `node.is_end == True`), mở khóa `newline_token_id`
-      để kết thúc câu thơ đúng 7 chữ 100%.
+    `LogitsProcessor` ép mô hình `PhoGPT-4B-Chat` (hoặc bất kỳ GPT nào) giải mã đúng 1 câu thơ 7 chữ:
+    gán `logit = -inf` cho mọi token vi phạm số chữ, sai Bằng/Trắc, sai Vần hoặc trùng chữ vần.
     """
 
     def __init__(
@@ -516,7 +840,7 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
         ]
 
     def _allowed_next_tokens(self, generated_ids: list[int]) -> list[int]:
-        syl_idx = 0  # 0..6 tương ứng tiếng 1..7
+        syl_idx = 0
         node = self.slot_tries[0].root
 
         for tid in generated_ids:
@@ -559,8 +883,7 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
 
 
 # ==============================================================================
-# PHẦN 5: PIPELINE SINH THƠ THẤT NGÔN BÁT CÚ HOÀN CHỈNH VỚI GPT
-# (Pre-Mask Prompt + Prefix-Trie Constrained Beam/Sampling + POS/Từ láy Reranking)
+# PHẦN 6: BỘ SINH THƠ THẤT NGÔN BÁT CÚ KHÉP KÍN VỚI PHOGPT-CHAT + PHOBERT BIO
 # ==============================================================================
 
 @dataclass
@@ -570,6 +893,8 @@ class CandidateLineScore:
     lm_score: float
     pos_match_ratio: float
     bio_match_ratio: float
+    morph_match_ratio: float
+    origin_match_ratio: float
     tu_lay_match_ratio: float
     repetition_penalty: float
 
@@ -577,8 +902,8 @@ class CandidateLineScore:
 class DuongLuatGPTGenerator:
     """
     Bộ sinh thơ Thất ngôn bát cú Đường luật kết nối trọn vòng khép kín:
-    `Rule Initial / Câu k -> Feature Extraction -> Pre-Mask Prompt -> GPT + PrefixTrie Constrained Decoding
-     -> Reranking Đối (POS + Biên từ + Từ láy ở Câu 4, 6) -> Sinh Câu k+1 ... -> Đủ 8 câu`.
+    `PhoBERT BIO (phobert-final) + VnCoreNLP POS -> DuongLuatRuleEngine Pre-Mask (### Câu hỏi / ### Trả lời)
+     -> Fine-tuned PhoGPT-4B-Chat + Prefix-Trie Constrained Decoding -> Reranking Đối (POS + Đơn/Ghép/Láy + HV/TV)`.
     """
 
     def __init__(
@@ -589,6 +914,7 @@ class DuongLuatGPTGenerator:
         trie_bank: Optional[SyllableTrieBank] = None,
         mlm_filler: Optional[MaskedLMConstraintFiller] = None,
         device: Optional[str] = None,
+        chat_format: str = "phogpt",
     ):
         self.model = gpt_model
         self.tokenizer = gpt_tokenizer
@@ -596,6 +922,7 @@ class DuongLuatGPTGenerator:
         self.extractor = extractor or PoetryFeatureExtractor(use_vncorenlp=False)
         self.trie_bank = trie_bank or SyllableTrieBank(gpt_tokenizer)
         self.mlm_filler = mlm_filler
+        self.chat_format = chat_format
 
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.trie_bank.eos_token_id
@@ -607,10 +934,9 @@ class DuongLuatGPTGenerator:
         line_idx: int,
     ) -> list[CandidateLineScore]:
         """
-        Chấm điểm các câu ứng viên 7 chữ (đã đúng 100% Bằng/Trắc và Vần nhờ Prefix-Trie):
-        - Thưởng điểm Đối Từ loại (`pos`), Đối Biên từ (`word_bio`) và Đối Từ láy (`require_tu_lay`)
-          ở Câu 4 (đối Câu 3) và Câu 6 (đối Câu 5).
-        - Phạt lặp từ quá nhiều so với các câu đã sinh trước đó.
+        Chấm điểm các câu ứng viên 7 chữ (đã đúng 100% Bằng/Trắc & Vần nhờ Prefix-Trie):
+        - Ở Câu 4 (đối Câu 3) và Câu 6 (đối Câu 5): thưởng điểm Đối POS, Biên từ `B/I`,
+          Cấu tạo từ (`DON`/`GHEP`/`LAY`), Nguồn gốc từ (`HV`/`TV`) từ `phobert-final` và Từ láy.
         """
         constraints = rule_engine.get_line_constraints(line_idx)
         prev_words: set[str] = set()
@@ -626,9 +952,11 @@ class DuongLuatGPTGenerator:
             except ValueError:
                 continue
 
-            pos_hits, pos_total = 0, 0
-            bio_hits, bio_total = 0, 0
-            tl_hits, tl_total = 0, 0
+            pos_hits = pos_total = 0
+            bio_hits = bio_total = 0
+            morph_hits = morph_total = 0
+            orig_hits = orig_total = 0
+            tl_hits = tl_total = 0
 
             if is_parallel_line:
                 for feat, rule in zip(analysis.syllables, constraints):
@@ -640,6 +968,14 @@ class DuongLuatGPTGenerator:
                         bio_total += 1
                         if feat.word_bio == rule.word_bio:
                             bio_hits += 1
+                    if rule.morph_type != "ANY":
+                        morph_total += 1
+                        if feat.morph_type == rule.morph_type:
+                            morph_hits += 1
+                    if rule.origin_type != "ANY":
+                        orig_total += 1
+                        if feat.origin_type == rule.origin_type:
+                            orig_hits += 1
                     if rule.require_tu_lay:
                         tl_total += 1
                         if feat.is_tu_lay:
@@ -647,22 +983,28 @@ class DuongLuatGPTGenerator:
 
             pos_ratio = (pos_hits / pos_total) if pos_total else 1.0
             bio_ratio = (bio_hits / bio_total) if bio_total else 1.0
+            morph_ratio = (morph_hits / morph_total) if morph_total else 1.0
+            orig_ratio = (orig_hits / orig_total) if orig_total else 1.0
             tl_ratio = (tl_hits / tl_total) if tl_total else 1.0
 
-            # Đếm số tiếng bị lặp trong chính câu hoặc lặp lại từ các câu trước
             cur_syls = [s.tieng for s in analysis.syllables]
             intra_repeats = 7 - len(set(cur_syls))
-            # Nếu câu có từ láy toàn bộ hợp pháp thì không phạt lặp nội câu cho cặp láy đó
             if any(s.tu_lay_type == "lay_toan_bo" for s in analysis.syllables):
                 intra_repeats = max(0, intra_repeats - 1)
             inter_repeats = sum(1 for w in cur_syls if w in prev_words)
             rep_pen = 0.6 * intra_repeats + 0.25 * inter_repeats
 
-            total = (
-                lm_logprob
-                + (1.5 * pos_ratio + 0.8 * bio_ratio + 1.8 * tl_ratio if is_parallel_line else 0.0)
-                - rep_pen
+            parallel_bonus = (
+                1.4 * pos_ratio
+                + 0.7 * bio_ratio
+                + 1.2 * morph_ratio
+                + 0.8 * orig_ratio
+                + 1.6 * tl_ratio
+                if is_parallel_line
+                else 0.0
             )
+            total = lm_logprob + parallel_bonus - rep_pen
+
             scored.append(
                 CandidateLineScore(
                     text=" ".join(tach_tieng_giu_hoa(text)),
@@ -670,6 +1012,8 @@ class DuongLuatGPTGenerator:
                     lm_score=lm_logprob,
                     pos_match_ratio=pos_ratio,
                     bio_match_ratio=bio_ratio,
+                    morph_match_ratio=morph_ratio,
+                    origin_match_ratio=orig_ratio,
                     tu_lay_match_ratio=tl_ratio,
                     repetition_penalty=rep_pen,
                 )
@@ -692,15 +1036,26 @@ class DuongLuatGPTGenerator:
         max_new_tokens: int = 64,
         use_constrained_decoding: bool = True,
     ) -> dict[str, Any]:
-        """Sinh Câu thứ `line_idx` (1..8) với Pre-Mask Prompt + Prefix-Trie Constrained Decoding."""
         prompt = rule_engine.build_gpt_masked_prompt(
             topic=topic,
             target_line_idx=line_idx,
             mask_level=mask_level,
+            chat_format=self.chat_format,
         )
         constraints = rule_engine.get_line_constraints(line_idx)
 
-        encoded = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(self.device)
+        raw_enc = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
+        # Loại bỏ `token_type_ids` để tương thích 100% với `vinai/PhoGPT-4B-Chat` (MPTForCausalLM)
+        encoded = {k: v.to(self.device) for k, v in raw_enc.items() if k != "token_type_ids"}
+        max_ctx = (
+            getattr(self.model.config, "max_seq_len", None)
+            or getattr(self.model.config, "max_position_embeddings", None)
+            or getattr(self.model.config, "n_positions", None)
+            or 2048
+        )
+        if encoded["input_ids"].shape[1] + max_new_tokens > max_ctx:
+            keep_len = max(32, int(max_ctx) - max_new_tokens)
+            encoded = {k: v[:, -keep_len:] for k, v in encoded.items()}
         prompt_len = encoded["input_ids"].shape[1]
 
         processors = LogitsProcessorList()
@@ -724,21 +1079,9 @@ class DuongLuatGPTGenerator:
             "output_scores": True,
         }
         if do_sample:
-            gen_kwargs.update(
-                {
-                    "do_sample": True,
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "num_beams": 1,
-                }
-            )
+            gen_kwargs.update({"do_sample": True, "temperature": temperature, "top_p": top_p, "num_beams": 1})
         else:
-            gen_kwargs.update(
-                {
-                    "do_sample": False,
-                    "num_beams": max(num_beams, n_ret),
-                }
-            )
+            gen_kwargs.update({"do_sample": False, "num_beams": max(num_beams, n_ret)})
 
         with torch.no_grad():
             outputs = self.model.generate(**encoded, **gen_kwargs)
@@ -764,7 +1107,6 @@ class DuongLuatGPTGenerator:
         ranked = self._rerank_candidates(raw_candidates, rule_engine, line_idx)
         best_line = ranked[0].text if ranked else (raw_candidates[0][0] if raw_candidates else "")
 
-        # Tùy chọn: nếu tắt Constrained Decoding (chạy baseline) mà câu còn lỗi luật cứng, dùng MLM sửa cục bộ
         mlm_repair_info = None
         if self.mlm_filler is not None and best_line and len(tach_tieng(best_line)) == 7:
             val = rule_engine.validate_line(line_idx, best_line, check_parallel_pos=False)
@@ -796,10 +1138,6 @@ class DuongLuatGPTGenerator:
         max_new_tokens: int = 64,
         use_constrained_decoding: bool = True,
     ) -> dict[str, Any]:
-        """
-        Sinh trọn vẹn bài thơ Thất ngôn bát cú Đường luật (8 câu × 7 chữ).
-        Có thể truyền sẵn `seed_first_line` (Câu 1 khởi đầu) hoặc để GPT tự sinh từ Câu 1.
-        """
         engine = DuongLuatRuleEngine(
             extractor=self.extractor,
             luat_ban_dau=luat_ban_dau,
