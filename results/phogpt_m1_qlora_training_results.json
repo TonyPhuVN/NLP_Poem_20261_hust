@@ -1,0 +1,62 @@
+{
+  "experiment_name": "PhoGPT-4B-Chat SFT + QLoRA 4-bit for Vietnamese Poetry Generation (Block 1)",
+  "base_model": "vinai/PhoGPT-4B-Chat",
+  "architecture": "MPTForCausalLM (ALiBi, trust_remote_code=True, attn_impl='torch')",
+  "colab_compat_runtime": "Python 3.12/3.13 + transformers==4.48.3 + patch_phogpt_compat",
+  "dataset_pipeline": {
+    "01_preprocess": "Libosa2707/vietnamese-poem -> NFC normalization -> quality filter -> 2-stage SHA-256 & MinHash LSH dedup (threshold=0.85) -> Google Sheets manual review (curated_poems.parquet) -> 90/5/5 poem-level split (0% data leakage)",
+    "02_instruction_generation": "Reverse Instruction Generation with Qwen/Qwen2.5-7B-Instruct (quality_score >= 3, FORBIDDEN_RULE_PATTERNS stripped so Block 1 focuses purely on poetic semantics & imagery; 30% Task A Topic->Poem, 40% Task B Instruction->Poem, 30% Task C Topic+Context->Continuation; lowercase poem output)",
+    "train_samples": 3049,
+    "val_samples": 168
+  },
+  "qlora_hyperparameters": {
+    "quantization": "4-bit NF4 + double quantization",
+    "target_modules": ["Wqkv", "out_proj", "up_proj", "down_proj"],
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.05,
+    "learning_rate": 0.0001,
+    "lr_scheduler_type": "cosine",
+    "warmup_ratio": 0.05,
+    "epochs": 3.0,
+    "max_seq_len": 512,
+    "optimizer": "paged_adamw_8bit",
+    "loss_type": "Completion-only Causal LM Loss (prompt tokens masked to -100, output prefixed with single leading space after '### Trả lời:')"
+  },
+  "drive_artifacts": {
+    "project_folder_id": "1AI6ZFBPfqcyt5DjU4AdaKasIFS8JtNep",
+    "final_adapter_folder_id": "1zqFbzQjA8zmovzGTUMbJoXsPtbjrEtJh",
+    "colab_drive_path": "/content/drive/MyDrive/PhoGPT-Poetry/checkpoints/M1_qlora/final_adapter",
+    "files": {
+      "adapter_config.json": "1TFTPU3SpLzCYdJaMY7vF39EwRru5wAiv",
+      "adapter_model.safetensors": "12hTbLXmAtwFzuWv2Odsqrq2V5RKfropd",
+      "special_tokens_map.json": "1A0iMduC3KuRIo5Jkjv9DiBf8l95hajVi",
+      "tokenizer.json": "1vJW_6JLNve7-_jUYUwHumzvP5LfXyRoT",
+      "tokenizer_config.json": "1LCdcah71yj0kQ0CLwj1L1ZgSRCi5JA57",
+      "README.md": "1sk6wW-jFUcDGEjlu3K0hxfpnAsDr9dMc"
+    }
+  },
+  "evaluation_comparison_M0_vs_M1": {
+    "final_val_loss": 3.091665267944336,
+    "M0_baseline": {
+      "test_loss": 3.5501,
+      "perplexity": 34.82,
+      "distinct_1": 0.3278,
+      "distinct_2": 0.8639,
+      "rep_3gram": 0.0029,
+      "rep_line": 0.0,
+      "avg_lines": 3.84,
+      "train_line_overlap": 0.0
+    },
+    "M1_qlora": {
+      "test_loss": 3.2272,
+      "perplexity": 25.21,
+      "distinct_1": 0.4886,
+      "distinct_2": 0.9219,
+      "rep_3gram": 0.0,
+      "rep_line": 0.0,
+      "avg_lines": 3.65,
+      "train_line_overlap": 0.0
+    }
+  }
+}

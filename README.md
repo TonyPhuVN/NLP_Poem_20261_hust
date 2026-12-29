@@ -1,105 +1,89 @@
 # Hệ Thống Sinh Thơ Thất Ngôn Bát Cú Đường Luật
-**PhoBERT BIO Lexical Extraction + Pre-Masking + QLoRA Fine-Tuned `PhoGPT-4B-Chat` + Prefix-Trie Constrained Decoding**
+**Tích Hợp 3 Khối: `PhoGPT-Poetry (M1_qlora)` + `PhoBERT BIO (phobert-final) & VnCoreNLP` + `Prefix-Trie Constrained Decoding & Mask-Filling`**
 
-Dự án xây dựng pipeline khép kín sinh thơ **Thất ngôn bát cú Đường luật** tiếng Việt (8 câu × 7 chữ), kết hợp mô hình phân loại token **PhoBERT** đã fine-tune trên 79.439 bài thơ cổ điển, phân tích từ loại **VnCoreNLP**, bộ suy diễn niêm luật & tạo khung mặt nạ sẵn (**Typed Pre-Masking**), huấn luyện tinh chỉnh **QLoRA 4-bit trên `vinai/PhoGPT-4B-Chat`**, giải mã có ràng buộc bằng **Prefix-Trie (DFSA) Constrained Decoding** và hậu kiểm sửa lỗi cục bộ bằng **PhoBERT Masked LM**.
+Dự án xây dựng hệ thống hoàn chỉnh sinh thơ **Thất ngôn bát cú Đường luật** tiếng Việt (8 câu × 7 chữ), tách biệt mạch lạc nhiệm vụ **sáng tạo ngữ nghĩa giàu chất thơ** và nhiệm vụ **kiểm soát niêm luật chặt chẽ** thông qua 3 khối phối hợp song song.
 
 ---
 
-## 1. Kiến trúc & Quy trình Tổng thể
+## 1. Kiến trúc 3 Khối & Quy trình Tổng thể
 
 ```mermaid
 flowchart TD
-    A["Tập dữ liệu 79.439 bài thơ<br/>(poems_40pct_word_bio_labeled.jsonl)"] --> B["Fine-tune vinai/phobert-base<br/>(RobertaForTokenClassification - 12 nhãn BIO)"]
-    B --> C["Trọng số phobert-final<br/>(Test F1 = 99.97%, Acc = 99.98%)"]
+    subgraph K1["Khối 1: Mô hình Ngôn ngữ Thơ (PhoGPT-Poetry)"]
+        D1["Libosa2707/vietnamese-poem<br/>01: Chuẩn hóa NFC + MinHash LSH Dedup + Lọc thủ công"] --> D2["02: Reverse Instruction Generation (Qwen2.5-7B)<br/>30% Dạng A | 40% Dạng B | 30% Dạng C (0% từ khóa luật)"]
+        D2 --> D3["03: SFT + QLoRA 4-bit trên vinai/PhoGPT-4B-Chat<br/>(Completion-only Loss -> M1_qlora/final_adapter)<br/>Perplexity: 34.82 -> 25.21 | Distinct-1: 0.328 -> 0.489"]
+    end
 
-    A --> D["Trích lọc thơ Thất ngôn bát cú (8x7)<br/>+ Sinh cặp dữ liệu SFT có gắn Pre-Mask"]
-    D --> E["Fine-tune QLoRA 4-bit (NF4)<br/>vinai/PhoGPT-4B-Chat (MPT: Wqkv, out_proj, up/down_proj)"]
+    subgraph K2["Khối 2: Phân tích Đặc trưng & Từ vựng Thơ (phobert_tho + VnCoreNLP)"]
+        P1["79.439 bài thơ gán nhãn BIO<br/>(poems_40pct_word_bio_labeled.jsonl)"] --> P2["Fine-tune vinai/phobert-base (12 nhãn BIO)<br/>Trọng số phobert-final (Test F1 = 99.97%, Acc = 99.98%)"]
+        P2 --> P3["PoetryFeatureExtractor<br/>(12 nhãn Đơn/Ghép/Láy x HV/TV + VnCoreNLP POS + Âm vị Vần/BT)"]
+    end
 
-    U["Chủ đề / Câu thơ đầu"] --> F["DuongLuatRuleEngine<br/>Xác định Luật B/T, Vần & Sinh Pre-Mask"]
-    C --> G["PoetryFeatureExtractor<br/>(Âm vị Vần/BT + VnCoreNLP POS + 12 nhãn PhoBERT BIO)"]
-    G --> F
-
-    F -->|"Prompt: ### Câu hỏi ... ### Trả lời"| H["Fine-tuned PhoGPT-4B-Chat"]
-    E --> H
-    I["SyllableTrieBank & Prefix-Trie DFSA<br/>(LogitsProcessor ép 7 chữ, B/T, Vần, Cấm trùng vần)"] --> H
-
-    H -->|"Beam Search: B câu ứng viên đúng luật cứng 100%"| J["Beam Reranking với PoetryFeatureExtractor<br/>(Ưu tiên Đối POS + Đơn/Ghép/Láy + Hán-Việt/Thuần Việt ở Câu 4, 6)"]
-    J -->|"Cập nhật Câu k vào Rule Engine"| F
-    J -->|"Nếu chạy chế độ không ràng buộc còn lỗi"| K["PhoBERT Masked LM + Constraint Filter<br/>(Chỉ gắn &lt;mask&gt; vị trí sai để sửa cục bộ)"]
-    J --> L["Bài thơ Thất ngôn bát cú hoàn chỉnh (8 câu x 7 chữ)"]
-    K --> L
+    subgraph K0["Khối 0: Quản lý Luật Đường Luật, Constrained Decoding & Mask-Filling"]
+        U["Chủ đề / Câu thơ đầu"] --> R1["DuongLuatRuleEngine<br/>1. Xuất Prompt ngữ nghĩa sạch Dạng B/C cho Khối 1<br/>2. Xuất Khung Pre-Mask 7 vị trí cho Khối 0 & Khối 2"]
+        D3 --> G1["Semantic Logits từ PhoGPT-4B-Chat + M1_qlora<br/>(sau '### Trả lời:' + dấu cách đầu dòng)"]
+        R1 --> G1
+        R1 --> T1["DuongLuatTrieLogitsProcessor (Prefix-Trie DFSA)<br/>Ép cứng 7 chữ, Bằng/Trắc, chống Hạ tam bình, Vần & Cấm trùng vần"]
+        G1 --> T1
+        T1 -->|"Constrained Beam Search (B ứng viên hợp lệ 100%)"| RK["Beam Reranking qua Khối 2<br/>(Ưu tiên Đối POS + Đơn/Ghép/Láy + HV/TV ở Câu 4 & Câu 6)"]
+        P3 --> RK
+        RK -->|"Cập nhật Câu k chữ thường vào Ngữ cảnh"| R1
+        RK -->|"Tùy chọn hậu kiểm câu nháp ngoài"| MLM["PhoBERT Masked LM + Constraint Filter<br/>(Chỉ gắn &lt;mask&gt; vị trí sai để điền khuyết)"]
+        RK --> OUT["Bài thơ Thất ngôn bát cú hoàn chỉnh (8 câu x 7 chữ)"]
+        MLM --> OUT
+    end
 ```
 
 ---
 
-## 2. Chi tiết từng Giai đoạn trong Quy trình
+## 2. Chi tiết từng Khối & Kết quả Thực nghiệm Đã Huấn luyện
 
-### Giai đoạn 1: Trích xuất Đặc trưng Đa tầng (`PoetryFeatureExtractor`)
-Mỗi câu thơ 7 chữ được ánh xạ về đúng trục **7 âm tiết** (`s_1 ... s_7`) với 4 nhóm đặc trưng:
-1. **Âm vị, Thanh điệu & Vần (`NLP_vần_BT.ipynb` nâng cấp):**
-   * Chuẩn hóa Unicode `NFC`/`NFD` tách dấu thanh để phân loại **Bằng (`B`: ngang, huyền)** và **Trắc (`T`: sắc, hỏi, ngã, nặng)**.
-   * Tách phụ âm đầu và chuẩn hóa phần vần hiệp thơ (xử lý ngoại lệ `gi-`, `qu-`, lược âm đệm `o/u` trong `hoa -> a`, `xuân -> ân`, `thuyền -> iên` và bảo toàn vần mở `uy`).
-2. **Phân tích Từ loại & Ranh giới từ (`VnCoreNLP`):**
-   * Sử dụng `wseg` (RDRsegmenter) và `pos` (MarMoT CRF trên chuẩn VLSP 2013), ánh xạ các từ đa âm tiết về nhãn biên từ `B`/`I` và gom nhóm POS thô (`N`, `V`, `A`, `E`, `NUM`, `P`, `R`, `C`) phục vụ kiểm tra phép Đối.
+### 2.1. Khối 1 — Fine-Tuning `vinai/PhoGPT-4B-Chat` bằng QLoRA (`PhoGPT-Poetry`)
+Khối 1 tập trung 100% vào **ngữ nghĩa, chủ đề, hình ảnh thơ và sự mạch lạc liên câu**, tuyệt đối không nhồi các nhãn luật thơ vào text prompt để bảo toàn độ tự nhiên của ngôn ngữ thơ:
+1. **Tiền xử lý & Lọc thủ công (`01_preprocess_poetry.ipynb`):** Chuẩn hóa Unicode `NFC`, làm sạch nhiễu HTML/metadata từ `Libosa2707/vietnamese-poem`, khử trùng lặp 2 tầng (**Exact SHA-256** → **Near-Dedup MinHash LSH** ngưỡng `0.85`), duyệt lọc chất lượng thủ công trên Google Sheets (`curated_poems.parquet`) và chia `90% / 5% / 5%` theo `poem_id` (**0% Data Leakage**).
+2. **Sinh ngược chỉ dẫn — Reverse Instruction Generation (`02_build_instructions.ipynb`):** Sử dụng Teacher LLM `Qwen/Qwen2.5-7B-Instruct` chấm `quality_score (1–5)`, lọc bài đạt `>= 3`, loại bỏ hoàn toàn từ khóa luật thơ (`FORBIDDEN_RULE_PATTERNS`) và tạo dữ liệu hội thoại theo tỷ lệ:
+   * **30% Dạng A (`Chủ đề → Thơ`):** `### Câu hỏi: {Chủ đề}\n\n### Trả lời: {thơ chữ thường}`
+   * **40% Dạng B (`Chỉ dẫn → Thơ`):** Dùng để khởi phát **Câu 1**.
+   * **30% Dạng C (`Chủ đề + Ngữ cảnh → Sinh tiếp thơ`):** Dùng để sinh tuần tự **Câu 2..8** dựa trên các câu thơ trước trong mục `Ngữ cảnh:`.
+3. **Huấn luyện SFT + QLoRA 4-bit (`03_train_and_eval_phogpt.ipynb`):**
+   * Cấu hình: `vinai/PhoGPT-4B-Chat` (`MPTForCausalLM`, bản vá tương thích `transformers==4.48.3` trên Python 3.12/3.13), 4-bit NF4, `target_modules = ["Wqkv", "out_proj", "up_proj", "down_proj"]`, `r = 16`, `lora_alpha = 32`, `lr = 1e-4` (cosine), `3 epochs` trên `3.049` mẫu train / `168` mẫu val với **Completion-only Causal LM Loss** (`labels = -100` trên toàn bộ prompt).
+
+#### Bảng so sánh Đánh giá `M0_baseline` vs. `M1_qlora` (trên tập Test độc lập)
+
+| Phiên bản | Test Loss ↓ | Perplexity ↓ | Distinct-1 ↑ | Distinct-2 ↑ | Lặp 3-gram ↓ | Lặp dòng ↓ | Trùng dòng Train ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`M0_baseline` (PhoGPT-4B-Chat gốc)** | `3.5501` | `34.82` | `0.3278` | `0.8639` | `0.0029` | `0.0000` | `0.0000` |
+| **`M1_qlora` (Sau Fine-tune QLoRA)** | **`3.2272`** | **`25.21`** | **`0.4886`** | **`0.9219`** | **`0.0000`** | **`0.0000`** | **`0.0000`** |
+
+*(Báo cáo đối chiếu chi tiết 12 mẫu sinh thực tế được lưu tại `results/comparison_M0_vs_M1_qlora.md` và `results/phogpt_m1_qlora_training_results.json`).*
+
+---
+
+### 2.2. Khối 2 — Phân tích Đặc trưng Đa tầng (`phobert_tho/phobert-final` + `VnCoreNLP`)
+Mỗi câu thơ 7 chữ được phân tích trên trục 7 âm tiết (`s_1 ... s_7`) gồm:
+1. **Âm vị, Vần & Bằng/Trắc (`NLP_vần_BT.ipynb` nâng cấp):** Tách dấu thanh `NFD`, tách âm đầu, xử lý ngoại lệ `gi-`, `qu-`, lược âm đệm `o/u` khi so vần thơ và bảo toàn vần mở `uy`.
+2. **Từ loại & Ranh giới từ (`VnCoreNLP`):** Tách từ `wseg` (RDRsegmenter) và gán nhãn `pos` (MarMoT CRF chuẩn VLSP 2013), gom nhóm từ loại thô (`N, V, A, E, NUM, P, R, C`) và nhãn biên từ `B/I`.
 3. **Phân loại Cấu tạo từ & Nguồn gốc từ bằng Trọng số `phobert-final` (`vinai/phobert-base`):**
-   * Mô hình `RobertaForTokenClassification` với `PhobertTokenizer (use_fast=False)` dự đoán **12 nhãn BIO** trực tiếp trên từng tiếng:
+   * Huấn luyện trên **79.439 bài thơ** (`poems_40pct_word_bio_labeled.jsonl`), chia `GroupShuffleSplit` theo `title` (`Train: 62.130` | `Val: 6.477` | `Test: 10.832`), dự đoán **12 nhãn BIO**: `B-DON_HV`, `B-DON_TV`, `B-GHEP_HV`, `I-GHEP_HV`, `B-GHEP_TV`, `I-GHEP_TV`, `B-LAY_HV`, `I-LAY_HV`, `B-LAY_TV`, `I-LAY_TV`, `B-KHAC`, `O`.
 
-| Nhóm cấu tạo từ | Hán-Việt (`HV`) | Thuần Việt (`TV`) | Khác / Ngoài |
-| :--- | :--- | :--- | :--- |
-| **Từ đơn (1 tiếng)** | `B-DON_HV` | `B-DON_TV` | `B-KHAC`, `O` |
-| **Từ ghép (≥ 2 tiếng)** | `B-GHEP_HV`, `I-GHEP_HV` | `B-GHEP_TV`, `I-GHEP_TV` | — |
-| **Từ láy (≥ 2 tiếng)** | `B-LAY_HV`, `I-LAY_HV` | `B-LAY_TV`, `I-LAY_TV` | — |
-
-#### Kết quả Huấn luyện Thực nghiệm của `phobert-final`
-* **Tập dữ liệu:** `79.439` bài thơ (`poems_40pct_word_bio_labeled.jsonl`), chia bằng `GroupShuffleSplit` theo tiêu đề bài thơ (`title`) để loại bỏ hoàn toàn hiện tượng rò rỉ dữ liệu (**Train:** `62.130` mẫu | **Validation:** `6.477` mẫu | **Test:** `10.832` mẫu).
-* **Cấu hình:** `vinai/phobert-base`, `lr = 2e-5`, `batch_size = 8`, `epochs = 8`, `weight_decay = 0.01`, `warmup_ratio = 0.1`, `fp16 = True`, chọn checkpoint tốt nhất theo `F1` (`checkpoint-62136`).
-
-| Tập đánh giá | Loss | Precision | Recall | F1-Score | Accuracy |
+| Tập đánh giá (`phobert-final`) | Loss | Precision | Recall | F1-Score | Accuracy |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Validation (`6.477` mẫu, Epoch 8)** | `0.000564` | `99.9865%` | `99.9368%` | **`99.9616%`** | `99.9818%` |
 | **Final Test (`10.832` mẫu độc lập)** | `0.000718` | `99.9892%` | `99.9421%` | **`99.9656%`** | `99.9830%` |
 
-*(Toàn bộ lịch sử huấn luyện chi tiết qua 8 epoch được lưu tại `results/phobert_bio_training_results.json` và `notebooks/PhoBERT_BIO_FineTuning_Results.ipynb`).*
-
 ---
 
-### Giai đoạn 2: Suy diễn Luật Thất Ngôn Bát Cú & Tạo Khung Mặt Nạ Sẵn (`DuongLuatRuleEngine`)
-* **Luật Bằng – Trắc & Niêm:** Chữ thứ 2 của Câu 1 quyết định toàn bài theo **Luật Bằng** hay **Luật Trắc**. Áp dụng *"Nhất tam ngũ bất luận, nhị tứ lục phân minh"*, kết hợp quy tắc Niêm (`1–8`, `2–3`, `4–5`, `6–7`) và **khóa chữ thứ 5 là `T` khi chữ 6–7 là `B–B`** để triệt tiêu lỗi đại kỵ *Hạ tam bình*.
-* **Luật Vần:** Hỗ trợ cả *Thủ cú nhập vận* (5 vần Bằng ở cuối câu `1, 2, 4, 6, 8`) và *Thủ cú bất nhập vận* (4 vần Bằng ở cuối câu `2, 4, 6, 8`); tự động ghi nhớ các tiếng vần đã gieo để **cấm trùng chữ vần** và **cấm lạc vận** ở câu lẻ (`3, 5, 7`).
-* **Luật Đối (Liên Thực 3–4 & Liên Luận 5–6):** Sau khi phân tích Câu 3 (hoặc Câu 5), hệ thống tự động sinh **Khung Mặt Nạ Có Thuộc Tính (Typed Pre-Mask)** cho Câu 4 (hoặc Câu 6), mã hóa đồng thời Thanh điệu, POS, Biên từ (`_`), Cấu tạo từ (`DON`/`GHEP`/`LAY`) và Nguồn gốc từ (`HV`/`TV`) vào đúng khuôn lệnh của `PhoGPT-4B-Chat`:
-
-```text
-### Câu hỏi:
-Sáng tác thơ Thất ngôn bát cú Đường luật (8 câu, mỗi câu đúng 7 chữ) giàu hình ảnh, đúng niêm luật.
-Chủ đề: Đêm khuya nhớ người
-Quy chuẩn: Luật Bằng, gieo vần 'an'. ...
-Các câu thơ trước đã hoàn thành:
-Câu 1: Hợi sang xanh biếc ngọn đèn tàn
-Câu 2: Gượng đốt lò vàng ngại với than
-Câu 3: Làn khói chập chờn vương nỗi nhớ
-Khung mặt nạ bắt buộc cho Câu 4: [M:V] [B:N:DON_TV] [M:V:LAY_TV]_[T:V:LAY_TV] [T:V] [B:N:GHEP_HV]_[B:V:GHEP_HV:vần=an]
-...
-
-### Trả lời:
-```
-
----
-
-### Giai đoạn 3: Fine-Tuning `vinai/PhoGPT-4B-Chat` bằng QLoRA (4-bit PEFT)
-* Trích lọc trực tiếp các bài thơ **Thất ngôn bát cú (8 câu × 7 chữ)** từ `poems_40pct_word_bio_labeled.jsonl`, dựng tập dữ liệu huấn luyện có giám sát theo từng dòng có gắn Pre-Mask khớp 1–1 với lúc suy luận.
-* Lượng tử hóa **4-bit NF4 (`bitsandbytes`)** giúp `vinai/PhoGPT-4B-Chat` chạy mượt ngay trên GPU T4 15GB của Google Colab.
-* Gắn **LoRA Adapter** lên đúng các lớp chiếu của kiến trúc **MPT (`MPTForCausalLM`)**: `Wqkv`, `out_proj`, `up_proj`, `down_proj`, kèm cơ chế **Response-Only Loss Masking** (gán nhãn `-100` cho toàn bộ token thuộc phần `### Câu hỏi: ... ### Trả lời:\n` để mô hình chỉ tối ưu hóa hàm mất mát trên đúng 7 chữ thơ đầu ra).
-
----
-
-### Giai đoạn 4: Giải mã Ràng buộc `Prefix-Trie (DFSA)` + `Beam Reranking` & `PhoBERT MLM`
-1. **Prefix-Trie Constrained Decoding (`SyllableTrieBank` & `DuongLuatTrieLogitsProcessor`):**
-   * Vì BPE của LLM tách một âm tiết tiếng Việt thành nhiều subword token, hệ thống tiền xử lý kho ~6.500+ âm tiết tiếng Việt chuẩn (gộp cùng vốn từ thơ cổ trong JSONL) thành các cây tiền tố (**DFSA**) theo từng nhóm ràng buộc (`ANY`, `B`, `T`, `RIME:<vần>`).
-   * Tại mỗi bước sinh token của `PhoGPT-4B-Chat`, mọi nhánh token dẫn tới âm tiết sai thanh, lệch vần, trùng chữ vần hoặc sai số chữ đều bị gán `logit = -inf`, và khóa kết thúc dòng `\n` ngay sau âm tiết thứ 7.
-2. **Line-Level Beam Reranking:**
-   * Sinh $B$ câu ứng viên hợp lệ 100% về luật cứng bằng Constrained Beam Search, sau đó chạy `PoetryFeatureExtractor` (`phobert-final` + `VnCoreNLP`) để chấm điểm xếp hạng lại theo độ khớp **Đối POS + Đối Cấu tạo từ (`DON`/`GHEP`/`LAY`) + Đối Nguồn gốc (`HV`/`TV`)** ở Câu 4 và Câu 6.
-3. **Violation-Driven Mask-Filling (`MaskedLMConstraintFiller`):**
-   * Trong chế độ sinh nháp không ràng buộc (hoặc hậu kiểm câu thơ ngoài), hệ thống tự động phát hiện các vị trí vi phạm luật, thay riêng các tiếng sai bằng `<mask>` và dùng ngữ cảnh 2 chiều của `vinai/phobert-base` kết hợp bộ lọc luật Đường luật để điền lại từ đúng luật có xác suất cao nhất.
+### 2.3. Khối 0 — Quản lý Luật Đường Luật, `Prefix-Trie Constrained Decoding` & `Mask-Filling`
+Vì Khối 1 (`M1_qlora`) chỉ đảm nhận chất thơ mà không tự khóa số chữ hay bằng trắc, Khối 0 và Khối 2 thực thi kiểm soát hình thức song song:
+1. **Bộ quản lý trạng thái luật (`DuongLuatRuleEngine`):**
+   * Tự động xuất **Prompt ngữ nghĩa sạch** (Dạng B cho Câu 1, Dạng C `Ngữ cảnh:` chữ thường cho Câu 2–8, kết thúc tại `"### Trả lời:"`) đúng chuẩn phân phối huấn luyện của `M1_qlora`.
+   * Song song đó, sinh **Khung Pre-Mask 7 vị trí** quy định Thanh Bằng/Trắc (chữ 2, 4, 6, 7), khóa chữ thứ 5 là `T` khi chữ 6–7 là `B–B` (chống *Hạ tam bình*), quy tắc Niêm (`1–8, 2–3, 4–5, 6–7`), hiệp vần Bằng ở `1, 2, 4, 6, 8` (hoặc `2, 4, 6, 8` nếu bất nhập vận), cấm trùng chữ vần, cấm lạc vận, và trích khuôn **Đối POS + Cấu tạo/Nguồn gốc từ (`LAY_TV`, `GHEP_HV`, `DON_HV`...)** từ Câu 3 sang Câu 4 (liên Thực) và từ Câu 5 sang Câu 6 (liên Luận).
+2. **Prefix-Trie DFSA Constrained Decoding (`SyllableTrieBank` & `DuongLuatTrieLogitsProcessor`):**
+   * Dựng cây tiền tố (**DFSA**) trên không gian subword `token_id` của `PhoGPT-4B-Chat` từ kho ~6.500+ âm tiết tiếng Việt chuẩn, đồng bộ chính xác dấu cách mở đầu (`" " + âm_tiết_chữ_thường`) ngay sau `"### Trả lời:"`.
+   * Gán `logit = -inf` cho mọi nhánh subword vi phạm số chữ, sai Bằng/Trắc, sai Vần hoặc lặp chữ vần đã dùng; mở khóa `\n` ngay khi kết thúc âm tiết thứ 7.
+3. **Beam Reranking & PhoBERT MLM Mask-Filling:**
+   * Chấm điểm lại $B$ câu ứng viên từ Constrained Beam Search bằng `phobert-final` + `VnCoreNLP` để chọn câu đối xứng tốt nhất về từ loại, từ láy và từ Hán-Việt/Thuần Việt ở Câu 4 & Câu 6.
+   * Cung cấp thêm `MaskedLMConstraintFiller` (`vinai/phobert-base`) để phát hiện tiếng sai trong câu thơ nháp bất kỳ, gắn `<mask>` cục bộ và điền lại từ đúng luật.
 
 ---
 
@@ -108,54 +92,36 @@ Khung mặt nạ bắt buộc cho Câu 4: [M:V] [B:N:DON_TV] [M:V:LAY_TV]_[T:V:L
 ```text
 Project/
 ├── src/
-│   ├── duong_luat_features_and_rules.py   # Phân tích Vần/BT, VnCoreNLP POS, 12 nhãn PhoBERT BIO & Luật + Pre-Mask
-│   ├── duong_luat_mask_and_decode.py      # PhoBERT MLM Mask-Filling, QLoRA PhoGPT-4B-Chat & Prefix-Trie Decoding
-│   ├── VNCOREALLUSER.py                   # Tự động cấu hình Java & khởi tạo VnCoreNLP đa nền tảng
+│   ├── duong_luat_features_and_rules.py   # Khối 2 & Luật: Vần/BT, VnCoreNLP POS, 12 nhãn phobert-final & Pre-Mask
+│   ├── duong_luat_mask_and_decode.py      # Khối 1 & Khối 0: Nạp PhoGPT M1_qlora, Prefix-Trie Decoding & MLM Repair
+│   ├── VNCOREALLUSER.py                   # Tự động cài đặt Java & khởi tạo VnCoreNLP đa nền tảng
 │   └── VNCORE.py                          # Script kiểm thử nhanh VnCoreNLP
 ├── notebooks/
-│   ├── Colab_Sinh_Tho_That_Ngon_Bat_Cu_GPT.ipynb   # Notebook Google Colab tự chứa (PhoBERT weights + QLoRA PhoGPT-Chat)
-│   ├── PhoBERT_BIO_FineTuning_Results.ipynb        # Notebook gốc huấn luyện & kết quả kiểm thử phobert-final (F1=99.97%)
+│   ├── Colab_Sinh_Tho_That_Ngon_Bat_Cu_GPT.ipynb   # Notebook Google Colab tích hợp trọn vẹn cả 3 Khối (chạy ngay)
 │   ├── NLP_That_Ngon_Bat_Cu_Full_Pipeline.ipynb    # Bản đồng bộ đầy đủ của Colab Pipeline
-│   └── NLP_vần_BT.ipynb                            # Notebook gốc phân tích âm vị Vần & Bằng/Trắc
+│   ├── PhoBERT_BIO_FineTuning_Results.ipynb        # Notebook huấn luyện & kiểm thử trọng số phobert-final (Khối 2)
+│   ├── NLP_vần_BT.ipynb                            # Notebook gốc phân tích âm vị Vần & Bằng/Trắc
+│   └── phogpt_finetuning/                          # Bộ 3 Notebook huấn luyện Khối 1 (PhoGPT-Poetry)
+│       ├── 01_preprocess_poetry.ipynb              # Lọc nhiễu, MinHash LSH Dedup & lọc thủ công Google Sheets
+│       ├── 02_build_instructions.ipynb             # Sinh ngược chỉ dẫn Dạng A/B/C bằng Qwen2.5-7B-Instruct
+│       └── 03_train_and_eval_phogpt.ipynb          # Fine-tune QLoRA 4-bit PhoGPT-4B-Chat & đánh giá M0 vs M1
 ├── results/
-│   └── phobert_bio_training_results.json  # Số liệu thực nghiệm 8 epoch & Test metrics của phobert-final
+│   ├── phobert_bio_training_results.json           # Số liệu 8 epoch & Test metrics (F1=99.97%) của phobert-final
+│   ├── phogpt_m1_qlora_training_results.json       # Cấu hình & chỉ số đánh giá M0 vs M1_qlora của PhoGPT-4B-Chat
+│   └── comparison_M0_vs_M1_qlora.md                # Báo cáo so sánh định lượng & 12 mẫu sinh thực tế M0 vs M1
 ├── docs/
-│   └── Proposed Methods in VnCoreNLP.docx # Tài liệu thuyết minh phương pháp tách từ & gán nhãn từ loại
-├── Research/                              # Các bài báo khoa học tham khảo (CharPoet, PoeTone, Couplet Generation...)
-├── requirements.txt                       # Danh sách thư viện chuẩn
-└── .gitignore                             # Quy tắc bỏ qua cache & file trọng số lớn khi đẩy lên GitHub
+│   └── Proposed Methods in VnCoreNLP.docx          # Tài liệu thuyết minh phương pháp VnCoreNLP
+├── Research/                                       # Các bài báo khoa học tham khảo
+├── requirements.txt                                # Danh sách thư viện chuẩn (transformers==4.48.3, peft, bitsandbytes...)
+└── .gitignore                                      # Chặn file cache & model nặng khi đẩy lên GitHub
 ```
 
 ---
 
-## 4. Hướng dẫn Chạy Hệ thống
+## 4. Hướng dẫn Chạy trên Google Colab
 
-### Cách 1: Chạy trực tiếp trên Google Colab (Khuyên dùng)
 1. Tải file `notebooks/Colab_Sinh_Tho_That_Ngon_Bat_Cu_GPT.ipynb` lên [Google Colab](https://colab.research.google.com/).
-2. Chọn **Runtime → Change runtime type → T4 GPU**.
-3. Chọn **Runtime → Run all**:
-   * Notebook tự động kết nối `/content/drive/MyDrive/phobert_tho/phobert-final` (hoặc tự tải bộ trọng số `phobert-final` qua `gdown` nếu tài khoản chưa gắn shortcut).
-   * Tự động fine-tune QLoRA `vinai/PhoGPT-4B-Chat` (hoặc nạp ngay LoRA adapter từ `/content/drive/MyDrive/phobert_tho/phogpt-4b-chat-lora-tho` nếu đã train trước đó) và sinh trọn vẹn bài thơ Thất ngôn bát cú Đường luật.
-
-### Cách 2: Chạy trên Máy cục bộ (Local)
-```bash
-pip install -r requirements.txt
-```
-Sử dụng trực tiếp trong Python:
-```python
-import sys
-sys.path.append("src")
-
-from duong_luat_features_and_rules import PoetryFeatureExtractor, ensure_phobert_bio_checkpoint
-from duong_luat_mask_and_decode import load_phogpt_chat_model, SyllableTrieBank, DuongLuatGPTGenerator
-
-bio_dir = ensure_phobert_bio_checkpoint(download_dir="./phobert-final")
-extractor = PoetryFeatureExtractor(bio_model_dir=bio_dir, use_vncorenlp=True)
-
-model, tokenizer = load_phogpt_chat_model("vinai/PhoGPT-4B-Chat", lora_adapter_dir="./phogpt-4b-chat-lora-tho")
-trie_bank = SyllableTrieBank(tokenizer)
-
-generator = DuongLuatGPTGenerator(model, tokenizer, extractor=extractor, trie_bank=trie_bank, chat_format="phogpt")
-poem = generator.generate_poem(topic="Đêm thu nhớ quê", luat_ban_dau="B", van_ban_dau="ang")
-print(poem["poem_text"])
-```
+2. Chọn **Runtime → Change runtime type → T4 GPU** (hoặc L4 / A100).
+3. Chạy **Cell 1** để cài `transformers==4.48.3` và các thư viện → bấm **Runtime → Restart session** → chạy tiếp từ **Cell 2 đến Cell 8**:
+   * Notebook tự động nạp trọng số **`phobert-final`** từ `/content/drive/MyDrive/phobert_tho/phobert-final` và trọng số QLoRA **`M1_qlora/final_adapter`** từ `/content/drive/MyDrive/PhoGPT-Poetry/checkpoints/M1_qlora/final_adapter` (nếu mở trên tài khoản Colab khác chưa gắn shortcut, hệ thống tự tải cả 2 bộ trọng số qua `gdown`).
+   * Sinh bài thơ **Thất ngôn bát cú Đường luật** hoàn chỉnh 8 câu × 7 chữ và xuất bảng đối chiếu niêm luật + 12 nhãn BIO từng câu.

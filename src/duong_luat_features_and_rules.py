@@ -162,6 +162,112 @@ def ensure_phobert_bio_checkpoint(
     return None
 
 
+# ==============================================================================
+# SỐ LIỆU KẾT QUẢ FINE-TUNING & TRỌNG SỐ QLORA `PhoGPT-Poetry/M1_qlora` (KHỐI 1)
+# ==============================================================================
+
+PHOGPT_M1_ADAPTER_DRIVE_FILES: dict[str, str] = {
+    "adapter_config.json": "1TFTPU3SpLzCYdJaMY7vF39EwRru5wAiv",
+    "adapter_model.safetensors": "12hTbLXmAtwFzuWv2Odsqrq2V5RKfropd",
+    "special_tokens_map.json": "1A0iMduC3KuRIo5Jkjv9DiBf8l95hajVi",
+    "tokenizer.json": "1vJW_6JLNve7-_jUYUwHumzvP5LfXyRoT",
+    "tokenizer_config.json": "1LCdcah71yj0kQ0CLwj1L1ZgSRCi5JA57",
+    "README.md": "1sk6wW-jFUcDGEjlu3K0hxfpnAsDr9dMc",
+}
+
+PHOGPT_M1_TRAINING_SUMMARY: dict[str, Any] = {
+    "base_model": "vinai/PhoGPT-4B-Chat",
+    "run_name": "M1_qlora",
+    "target_modules": ["Wqkv", "out_proj", "up_proj", "down_proj"],
+    "train_samples": 3049,
+    "val_samples": 168,
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "learning_rate": 1e-4,
+    "epochs": 3.0,
+    "final_val_loss": 3.091665,
+    "comparison": {
+        "M0_baseline": {
+            "test_loss": 3.5501,
+            "perplexity": 34.82,
+            "distinct_1": 0.3278,
+            "distinct_2": 0.8639,
+            "rep_3gram": 0.0029,
+            "rep_line": 0.0000,
+        },
+        "M1_qlora": {
+            "test_loss": 3.2272,
+            "perplexity": 25.21,
+            "distinct_1": 0.4886,
+            "distinct_2": 0.9219,
+            "rep_3gram": 0.0000,
+            "rep_line": 0.0000,
+        },
+    },
+}
+
+
+def print_phogpt_m1_training_report() -> None:
+    """In bảng tổng hợp kết quả Fine-tuning QLoRA `PhoGPT-4B-Chat` (`M1_qlora`) từ `PhoGPT-Poetry`."""
+    s = PHOGPT_M1_TRAINING_SUMMARY
+    m0 = s["comparison"]["M0_baseline"]
+    m1 = s["comparison"]["M1_qlora"]
+    print("=" * 78)
+    print(f"BÁO CÁO TRỌNG SỐ QLORA ĐÃ HUẤN LUYỆN: {s['base_model']} -> {s['run_name']}/final_adapter")
+    print(
+        f"Dữ liệu SFT : Train={s['train_samples']:,} | Val={s['val_samples']:,} (30% A / 40% B / 30% C, 0% Data Leakage)"
+    )
+    print(
+        f"Cấu hình    : 4-bit NF4 | target_modules={s['target_modules']} | "
+        f"r={s['lora_r']}, alpha={s['lora_alpha']}, lr={s['learning_rate']}, epochs={s['epochs']}"
+    )
+    print(f"Final Val Loss: {s['final_val_loss']:.4f}")
+    print("-" * 78)
+    print(f"{'Phiên bản':<15} | {'Test Loss ↓':<12} | {'Perplexity ↓':<13} | {'Distinct-1 ↑':<13} | {'Distinct-2 ↑':<13} | {'Lặp 3-gram ↓':<12}")
+    print("-" * 78)
+    print(f"{'M0_baseline':<15} | {m0['test_loss']:<12.4f} | {m0['perplexity']:<13.2f} | {m0['distinct_1']:<13.4f} | {m0['distinct_2']:<13.4f} | {m0['rep_3gram']:<12.4f}")
+    print(f"{'M1_qlora':<15} | {m1['test_loss']:<12.4f} | {m1['perplexity']:<13.2f} | {m1['distinct_1']:<13.4f} | {m1['distinct_2']:<13.4f} | {m1['rep_3gram']:<12.4f}")
+    print("=" * 78)
+
+
+def ensure_phogpt_lora_adapter(
+    preferred_dirs: tuple[str, ...] = (
+        "/content/drive/MyDrive/PhoGPT-Poetry/checkpoints/M1_qlora/final_adapter",
+        "/content/drive/MyDrive/PhoGPT_Poetry/checkpoints/M1_qlora/final_adapter",
+    ),
+    download_dir: str = "/content/phogpt-m1-qlora-adapter",
+    auto_download_from_drive: bool = True,
+) -> Optional[str]:
+    """
+    Tìm thư mục LoRA adapter `M1_qlora/final_adapter` đã fine-tune của nhóm trên Google Drive;
+    nếu tài khoản Colab chưa gắn shortcut `PhoGPT-Poetry`, tự động tải adapter (~100MB) qua `gdown`.
+    """
+    req = ("adapter_config.json", "adapter_model.safetensors")
+    for cand in list(preferred_dirs) + [download_dir]:
+        if cand and os.path.isdir(cand) and all(os.path.exists(os.path.join(cand, fn)) for fn in req):
+            return cand
+
+    if not auto_download_from_drive:
+        return None
+
+    try:
+        import gdown
+    except ImportError:
+        print("[Lưu ý] Chưa cài `gdown` nên không tự tải M1_qlora/final_adapter từ Drive ID.")
+        return None
+
+    os.makedirs(download_dir, exist_ok=True)
+    print(f">>> Đang tải trọng số LoRA `M1_qlora/final_adapter` từ Google Drive về '{download_dir}'...")
+    for fname, fid in PHOGPT_M1_ADAPTER_DRIVE_FILES.items():
+        dst = os.path.join(download_dir, fname)
+        if not os.path.exists(dst):
+            gdown.download(f"https://drive.google.com/uc?id={fid}", dst, quiet=False)
+
+    if all(os.path.exists(os.path.join(download_dir, fn)) for fn in req):
+        return download_dir
+    return None
+
+
 def parse_bio_lexical_tag(bio_tag: str) -> tuple[str, str, str]:
     """
     Phân rã nhãn trong tập 12 nhãn của `phobert-final` thành `(bio_prefix, morph_type, origin_type)`:
@@ -1331,20 +1437,41 @@ class DuongLuatRuleEngine:
         topic: str,
         target_line_idx: Optional[int] = None,
         mask_level: int = 3,
-        chat_format: str = "phogpt",  # 'phogpt' (### Câu hỏi: ... ### Trả lời:\n) hoặc 'plain'
+        chat_format: str = "phogpt_m1",  # 'phogpt_m1' (chuẩn M1_qlora), 'phogpt_masked', hoặc 'plain'
     ) -> str:
         """
-        Tạo Prompt chứa Luật + Khung Pre-Mask sẵn:
-        - `chat_format="phogpt"`: Chuẩn template `### Câu hỏi:\\n{instruction}\\n\\n### Trả lời:\\n`
-          của `vinai/PhoGPT-4B-Chat` (khớp 1-1 giữa pha Fine-tuning QLoRA và pha Constrained Decoding).
+        Tạo Prompt đưa vào mô hình sinh thơ:
+        - `chat_format="phogpt_m1"` (MẶC ĐỊNH — khớp 100% với trọng số `PhoGPT-Poetry/M1_qlora/final_adapter`):
+          Tuyệt đối KHÔNG nhồi từ khóa luật thơ hay ký hiệu `[M:B:T]` vào text prompt (đúng quy ước Mục 4.4
+          của `02_build_instructions.ipynb`). Sử dụng Dạng B cho Câu 1 và Dạng C (`Ngữ cảnh:` chữ thường)
+          cho Câu 2..8, kết thúc tại `### Trả lời:` (không xuống dòng) để Khối 0/2 ép mặt nạ trực tiếp
+          ở tầng `Prefix-Trie Constrained Decoding` + `PhoBERT BIO/POS Reranking`.
+        - `chat_format="phogpt_masked"`: Chèn tường minh chuỗi Typed Pre-Mask vào trong `### Câu hỏi:`.
         - `chat_format="plain"`: Dạng văn bản tiếp nối thuần cho các base CausalLM (như GPT-2).
         """
+        clean_topic = topic.strip()
+
+        if chat_format == "phogpt_m1":
+            prev_lower_lines = [
+                " ".join(s.tieng for s in self.lines[idx].syllables)
+                for idx in sorted(self.lines)
+                if target_line_idx is None or idx < target_line_idx
+            ]
+            if not prev_lower_lines:
+                # Khớp chính xác mẫu Dạng B lúc train M1_qlora
+                instruction = f"Hãy viết một đoạn thơ về {clean_topic}, sử dụng ngôn ngữ cô đọng và giàu hình ảnh."
+                return f"### Câu hỏi: {instruction}\n\n### Trả lời:"
+            # Khớp chính xác mẫu Dạng C lúc train M1_qlora
+            context_block = "\n".join(prev_lower_lines)
+            instruction = f"Viết tiếp đoạn thơ về chủ đề {clean_topic}."
+            return f"### Câu hỏi: {instruction}\n\nNgữ cảnh:\n{context_block}\n\n### Trả lời:"
+
         ten_luat = "Luật Bằng" if self.luat_chinh == "B" else "Luật Trắc"
         van_info = f"vần '{self.target_van}'" if self.target_van else "vần Bằng tự chọn ở chữ thứ 7"
 
         inst_lines = [
             "Sáng tác thơ Thất ngôn bát cú Đường luật (8 câu, mỗi câu đúng 7 chữ) giàu hình ảnh, đúng niêm luật.",
-            f"Chủ đề: {topic}",
+            f"Chủ đề: {clean_topic}",
             f"Quy chuẩn: {ten_luat}, gieo {van_info}. Ký hiệu mặt nạ: [B]=Bằng, [T]=Trắc, [M]=tự do, '_'=nối từ ghép/từ láy, LAY/GHEP/DON=từ láy/ghép/đơn, HV/TV=Hán-Việt/Thuần Việt.",
         ]
 
@@ -1356,7 +1483,7 @@ class DuongLuatRuleEngine:
                 else:
                     inst_lines.append(f"Câu {idx}: {mask_str}")
             instruction = "\n".join(inst_lines)
-            if chat_format == "phogpt":
+            if chat_format in ("phogpt", "phogpt_masked"):
                 return f"### Câu hỏi:\n{instruction}\n\n### Trả lời:\n"
             return instruction + "\n\nBài thơ hoàn chỉnh:\n"
 
@@ -1380,7 +1507,7 @@ class DuongLuatRuleEngine:
         inst_lines.append(f"Chỉ viết đúng 7 chữ của Câu {target_line_idx}, không giải thích hay đánh số đầu dòng.")
         instruction = "\n".join(inst_lines)
 
-        if chat_format == "phogpt":
+        if chat_format in ("phogpt", "phogpt_masked"):
             return f"### Câu hỏi:\n{instruction}\n\n### Trả lời:\n"
         return instruction + f"\nCâu {target_line_idx}:\n"
 
