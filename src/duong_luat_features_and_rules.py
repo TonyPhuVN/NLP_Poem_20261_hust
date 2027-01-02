@@ -22,6 +22,7 @@ Tích hợp đầy đủ:
 from __future__ import annotations
 
 from collections import Counter
+import base64
 import glob
 import inspect
 import json
@@ -33,6 +34,7 @@ import re
 import shutil
 import unicodedata as ud
 import warnings
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -517,12 +519,14 @@ def _ket_hop_hop_le(onset: str, rime: str) -> bool:
     if onset == "p":
         return rime in ("in",)
     if onset == "qu":
-        if rime in ("ôc", "ôt"):
+        if rime in ("ôc", "ôt", "uôc", "uôt"):
             return True
         if first in ("o", "ô", "ơ", "u", "ư") or rime.startswith("iê"):
             return False
         return True
     if onset == "gi":
+        if rime in ("i", "in", "iêng", "iêu", "iêt", "iêc"):
+            return True
         return first not in ("i", "y")
     if onset != "" and rime.startswith("y") and onset not in ("h", "k", "l", "m", "qu", "s", "t", "th", "v"):
         return False
@@ -536,7 +540,7 @@ def _ket_hop_hop_le(onset: str, rime: str) -> bool:
 
 
 def is_valid_vietnamese_syllable(word: str) -> bool:
-    """FSA kiểm tra một chuỗi có phải là 1 âm tiết tiếng Việt chuẩn hay không."""
+    """FSA kiểm tra một chuỗi có tuân thủ cấu trúc âm vị - chính tả âm tiết tiếng Việt hay không."""
     if not word or not re.fullmatch(r"[a-zA-ZÀ-ỹ]+", word):
         return False
     info = phan_tich_tieng(word)
@@ -546,45 +550,303 @@ def is_valid_vietnamese_syllable(word: str) -> bool:
         return False
     if info["van_goc"].endswith(CHECKED_ENDINGS) and info["thanh"] not in ("sắc", "nặng"):
         return False
-    return True
+    return _ket_hop_hop_le(info["am_dau"], info["van_goc"])
+
+
+# Danh sách chặn các âm tiết giả / từ ma do ghép vần hoặc tiếng lóng ngoại lai không dùng trong thơ Đường luật
+NON_POETIC_NOISE_SYLLABLES: frozenset[str] = frozenset(
+    {
+        "boa", "boà", "bòa", "coa", "coà", "còa", "moa", "moà", "mòa", "voa", "voan",
+        "ngoà", "ngòa", "ròa", "roà", "thoan", "thoàn", "nhoan", "nhoàn",
+        "boan", "boàn", "coan", "coàn", "doan", "doàn", "moan", "moàn", "phoan", "phoàn", "roan", "roàn",
+        "gioa", "gioà", "giòa", "goa", "goà", "gòa", "gioan", "gioàn", "goan", "goàn", "noan", "noàn",
+        "loàn", "soàn", "oàn", "thoà", "thòa", "đoa", "doa", "soa", "tran", "pin", "i",
+        "gío", "qúa", "tiển",
+    }
+)
+
+# 6.612 âm tiết tiếng Việt CÓ NGHĨA THỰC TẾ (đối chiếu từ 34.203 mục từ điển chuẩn `VnCoreNLP vi-vocab`
+# và từ vựng nguyên từ `PhoBERT`, thay thế hoàn toàn tích Đề-các 16.353 âm tiết gây ra từ vô nghĩa)
+_ATTESTED_VN_SYLLABLES_B64: str = (
+    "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"
+    "/E3j/I1IfyPW36wYQH3XGaEOOpEXlGxM/Zvg/o0XlGzCBtiEEbAJ9t/E+pFNmAGboHz0b+4vZtKOTnt6jFgjs2Vv"
+    "pcs4fYagpU4mAt+YwVFrqxyqt65WZ6gPdG7IvzGrb6B1KaPOxuS9Cfa2zgd9qPfV8NKHjprbav0pWd+Hfgqls+sx"
+    "bHWjW42/VYst/bdnCKrOOIVpfXNYkrI5EPzmsCRlYyq36q0ZpRHZhnUpUuCf9Zn1jcuhcXbudVWNvjew9sa0vTFv"
+    "byDuzYqn7YcNbW9WfuQi7s3Kzz0eO9y9gbw3K38Eou/Nyp+DCHyz8pWLwjdi5g2svFnx4YiSN0RCNit/TtwRtCxF"
+    "n78Q9NkjjpG+tD2dPiM422df2R2Clnfcyt0zJHdyR8svCAp4gFDxRly8MfFuxLwbqHcD7W7MuxtYdrPylIJsN+LX"
+    "DQS7Eblugks3B/aMnRo779wnnK+NuXITZLlZHWYprLhZea7GVCXQgMqh+tDuuXOPK4935bZXbns1WlWrLeradTdu"
+    "eRNHrrs5Q+3db+9+tx761h1ucyhfxq2b3rrppxzKlXfucpdDufTe4z24yzfkd8lGfUiuBcKT/i30c8s4+pdlHL2w"
+    "PLZiYGXSNl6EsDHXoZ5Zra18RY3pNqa6jblu40UIm+C8DbS2CRbbQEwbs9EGItqYcjZeDrCBUTamFFT08ufQCGUT"
+    "yf4NPLIxkaB86x8to8XeMo4+WeqonbExx6ZRx0awDqobzw3ngeYG88DygPLw5zaB6AHoged26zZ26zYRD9o4xbSx"
+    "l4eK0l9d+lscPnftc3d9Xq1amza3BAgy1TeAArgtYFCEdKMlZBsQAoAAHwQP3IohghsRQCgPs1HsdANSYM1vBBfG"
+    "Ca0f25CN2ciw3wAbzVzeNBt5o1XiG6yzDcGwDTbaxhMSUMdc23gVzsb4zjxtgvJvFHxH6HR+hn6EfoJMZT9FP0Rb"
+    "dBs/Qtl1Gya0rbhNTGtmdUxq5rRD+xtC+xtP7IbuEl8l7iUejobj9rduW2pb1tZLrJo4bdu2bWdHw7P21xo0a2CQ"
+    "STE0wh1apzaBhjaBhjaBBk2goVkFA5NoYBINnkQDk2hwxHDwXBo8l4aYS4Pn0uDZM3j2DJ41Q0yXwQnKwbHFwbNl"
+    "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"
+    "eVM="
+)
+
+ATTESTED_VIETNAMESE_SYLLABLES: frozenset[str] = (
+    frozenset(zlib.decompress(base64.b64decode(_ATTESTED_VN_SYLLABLES_B64)).decode("utf-8").split())
+    - NON_POETIC_NOISE_SYLLABLES
+)
+_RUNTIME_EXTRA_ATTESTED_SYLLABLES: set[str] = set()
+
+
+def is_attested_vietnamese_syllable(word: str) -> bool:
+    """Kiểm tra âm tiết có thực sự tồn tại và có nghĩa trong từ điển tiếng Việt / kho thơ hay không."""
+    if not word:
+        return False
+    low = ud.normalize("NFC", word.strip().lower())
+    if low in NON_POETIC_NOISE_SYLLABLES:
+        return False
+    return low in ATTESTED_VIETNAMESE_SYLLABLES or low in _RUNTIME_EXTRA_ATTESTED_SYLLABLES
 
 
 def build_standard_vietnamese_syllables(
     extra_texts: Optional[list[str]] = None,
     jsonl_path: Optional[str] = None,
-    max_jsonl_rows: int = 15000,
+    max_jsonl_rows: int = 25000,
+    min_jsonl_freq: int = 5,
 ) -> list[str]:
-    """Xây dựng kho âm tiết tiếng Việt hợp lệ phục vụ Prefix-Trie Constrained Decoding & Mask-Filling."""
-    syllables: set[str] = set()
-
-    for onset in VALID_ONSETS:
-        for rime in STANDARD_VIETNAMESE_RIMES:
-            if not _ket_hop_hop_le(onset, rime):
-                continue
-            is_checked = rime.endswith(CHECKED_ENDINGS)
-            valid_tones = ("sắc", "nặng") if is_checked else ("ngang", "huyền", "sắc", "hỏi", "ngã", "nặng")
-            for t_name in valid_tones:
-                syllables.add(onset + _dat_dau_thanh(rime, t_name, modern_style=False))
-                if rime in ("oa", "oe", "uy"):
-                    syllables.add(onset + _dat_dau_thanh(rime, t_name, modern_style=True))
-
-    for gi_base, allowed_tones in (
-        ("gi", ("ngang", "huyền", "sắc", "hỏi", "ngã", "nặng")),
-        ("gin", ("ngang", "huyền", "sắc", "hỏi", "ngã", "nặng")),
-        ("giêng", ("ngang", "huyền", "sắc", "hỏi", "ngã", "nặng")),
-        ("giêu", ("ngang", "huyền", "sắc", "hỏi", "ngã", "nặng")),
-        ("giêt", ("sắc", "nặng")),
-        ("giêc", ("sắc", "nặng")),
-    ):
-        for t_name in allowed_tones:
-            if gi_base == "gi":
-                syllables.add("g" + _dat_dau_thanh("i", t_name))
-            elif gi_base == "gin":
-                syllables.add("g" + _dat_dau_thanh("in", t_name))
-            else:
-                syllables.add("gi" + _dat_dau_thanh(gi_base[2:], t_name))
+    """
+    Xây dựng kho âm tiết tiếng Việt CÓ NGHĨA phục vụ Prefix-Trie Constrained Decoding & Mask-Filling.
+    - Khởi tạo từ `ATTESTED_VIETNAMESE_SYLLABLES` (6.612 âm tiết tiếng Việt thực tế từ từ điển chuẩn VnCoreNLP
+      & từ vựng nguyên từ PhoBERT, tuyệt đối không sinh tích Đề-các gây ra từ vô nghĩa như `ngoà`, `ròa`, `thoàn`, `nhoan`).
+    - Nếu cung cấp `jsonl_path` (`poems_clean_bio_pos_vncorenlp.jsonl`), chỉ bổ sung các âm tiết thơ cổ/Hán-Việt
+      xuất hiện lặp lại tối thiểu `min_jsonl_freq` lần để chặn lỗi chính tả đơn lẻ trong dữ liệu thu thập.
+    """
+    syllables: set[str] = set(ATTESTED_VIETNAMESE_SYLLABLES)
 
     if jsonl_path and os.path.exists(jsonl_path):
+        corpus_counts: Counter[str] = Counter()
         with open(jsonl_path, encoding="utf-8") as f:
             for line_i, line in enumerate(f):
                 if max_jsonl_rows and line_i >= max_jsonl_rows:
@@ -594,14 +856,19 @@ def build_standard_vietnamese_syllables(
                 row = json.loads(line)
                 for w in row.get("words", []):
                     for s in tach_tieng(w):
-                        if is_valid_vietnamese_syllable(s):
-                            syllables.add(s)
+                        if s not in NON_POETIC_NOISE_SYLLABLES and is_valid_vietnamese_syllable(s):
+                            corpus_counts[s] += 1
+        for s, cnt in corpus_counts.items():
+            if cnt >= max(1, min_jsonl_freq):
+                syllables.add(s)
+                _RUNTIME_EXTRA_ATTESTED_SYLLABLES.add(s)
 
     if extra_texts:
         for txt in extra_texts:
             for s in tach_tieng(txt):
-                if is_valid_vietnamese_syllable(s):
+                if s not in NON_POETIC_NOISE_SYLLABLES and is_valid_vietnamese_syllable(s):
                     syllables.add(s)
+                    _RUNTIME_EXTRA_ATTESTED_SYLLABLES.add(s)
 
     return sorted(syllables)
 
@@ -689,14 +956,18 @@ class SyllablePOSLexicon:
     ):
         self.pos_counts: dict[str, Counter[str]] = {}
         self.origin_counts: dict[str, Counter[str]] = {}
+        self.word_freq: Counter[str] = Counter()
+        self.has_corpus_stats: bool = False
         self.min_secondary_prob = min_secondary_prob
 
         # 1. Khởi tạo hạt giống từ từ điển thơ Đường luật cơ sở
         for word, p_tag in FALLBACK_LEXICON_POS_NVAO.items():
             self.pos_counts[word] = Counter({p_tag: 3})
+            self.word_freq[word] += 3
 
         # 2. Học phân phối thực nghiệm từ `poems_clean_bio_pos_vncorenlp.jsonl` (nếu có)
         if bio_pos_jsonl_path and os.path.exists(bio_pos_jsonl_path):
+            self.has_corpus_stats = True
             with open(bio_pos_jsonl_path, encoding="utf-8") as f:
                 for idx, raw_line in enumerate(f):
                     if max_rows and idx >= max_rows:
@@ -711,10 +982,11 @@ class SyllablePOSLexicon:
 
                     for w, p_lbl in zip(words, pos_labels):
                         wl = w.strip().lower()
-                        if wl and p_lbl in POS_BIT_MAP:
+                        if wl and wl not in NON_POETIC_NOISE_SYLLABLES and p_lbl in POS_BIT_MAP:
                             if wl not in self.pos_counts:
                                 self.pos_counts[wl] = Counter()
                             self.pos_counts[wl][p_lbl] += 1
+                            self.word_freq[wl] += 1
 
                     for w, b_lbl in zip(words, bio_labels):
                         wl = w.strip().lower()
@@ -1442,6 +1714,8 @@ class SlotConstraint:
     def check_syllable(self, syl: str) -> list[str]:
         errs: list[str] = []
         p = phan_tich_tieng(syl)
+        if not is_attested_vietnamese_syllable(p["tieng"]):
+            errs.append(f"từ không có nghĩa trong từ điển tiếng Việt ('{p['tieng']}')")
         if self.bang_trac in ("B", "T") and p["bang_trac"] != self.bang_trac:
             errs.append(f"sai B/T (cần {self.bang_trac}, hiện là {p['bang_trac']})")
         if self.van and p["van"] != self.van:
@@ -1833,6 +2107,8 @@ class DuongLuatRuleEngine:
             # Khi kiểm tra luật cứng đơn thuần, không báo lỗi Đồng tự đối làm hỏng sửa vần MLM trừ khi bật check_parallel_pos
             errs = []
             p = phan_tich_tieng(syl_feat.tieng)
+            if not is_attested_vietnamese_syllable(p["tieng"]):
+                errs.append(f"từ không có nghĩa trong từ điển tiếng Việt ('{p['tieng']}')")
             if rule.bang_trac in ("B", "T") and p["bang_trac"] != rule.bang_trac:
                 errs.append(f"sai B/T (cần {rule.bang_trac}, hiện là {p['bang_trac']})")
             if rule.van and p["van"] != rule.van:

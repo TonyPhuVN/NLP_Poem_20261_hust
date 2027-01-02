@@ -36,6 +36,7 @@ from duong_luat_features_and_rules import (
     compute_couplet_semantic_similarity,
     detect_tu_lay_pair,
     ensure_phogpt_lora_adapter,
+    is_attested_vietnamese_syllable,
     is_valid_vietnamese_syllable,
     phan_tich_tieng,
     tach_tieng,
@@ -150,7 +151,7 @@ class MaskedLMConstraintFiller:
         if len(parts) != 1:
             return None
         syl = parts[0]
-        if not is_valid_vietnamese_syllable(syl):
+        if not is_valid_vietnamese_syllable(syl) or not is_attested_vietnamese_syllable(syl):
             return None
         return syl
 
@@ -411,6 +412,7 @@ class SyllableTrie:
     def __init__(self) -> None:
         self.root = TrieNode()
         self.num_sequences: int = 0
+        self.has_single_token_word: bool = False
 
     def insert(
         self,
@@ -422,6 +424,8 @@ class SyllableTrie:
     ) -> None:
         if not token_ids:
             return
+        if len(token_ids) == 1:
+            self.has_single_token_word = True
         node = self.root
         node.subtree_pos_bits |= pos_bits
         node.subtree_dom_pos_bits |= dom_pos_bit
@@ -454,7 +458,7 @@ class SyllableTrieBank:
         syllables: Optional[list[str]] = None,
         pos_lexicon: Optional[SyllablePOSLexicon] = None,
         bio_pos_jsonl_path: Optional[str] = None,
-        harvest_from_tokenizer: bool = True,
+        harvest_from_tokenizer: bool = False,
         max_tokens_per_syllable: Optional[int] = None,
         allow_capitalized_bos: bool = True,
     ):
@@ -513,6 +517,7 @@ class SyllableTrieBank:
         }
 
     def _harvest_valid_syllables_from_tokenizer(self) -> set[str]:
+        """Chỉ thu nhận thêm các token nguyên từ ĐÃ ĐƯỢC CHỨNG THỰC trong từ điển tiếng Việt (chặn mảnh BPE & từ ma)."""
         found: set[str] = set()
         try:
             vocab = self.tokenizer.get_vocab()
@@ -525,7 +530,7 @@ class SyllableTrieBank:
                 continue
             if txt and txt.isalpha():
                 low = txt.lower()
-                if is_valid_vietnamese_syllable(low):
+                if is_valid_vietnamese_syllable(low) and is_attested_vietnamese_syllable(low):
                     found.add(low)
         return found
 
@@ -652,6 +657,9 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
         pos_dom_bonus: float = 2.0,
         pos_sec_bonus: float = 0.9,
         pos_mismatch_penalty: float = 1.4,
+        unattested_in_corpus_penalty: float = 0.75,
+        multi_token_prefix_penalty: float = 1.4,
+        rhyme_multi_token_prefix_penalty: float = 2.6,
         preferred_tone_bonus: float = 1.6,
         redup_pair_bonus: float = 2.6,
         co_binh_rescue_bonus: float = 1.8,
@@ -675,6 +683,9 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
         self.pos_dom_bonus = pos_dom_bonus
         self.pos_sec_bonus = pos_sec_bonus
         self.pos_mismatch_penalty = pos_mismatch_penalty
+        self.unattested_in_corpus_penalty = unattested_in_corpus_penalty
+        self.multi_token_prefix_penalty = multi_token_prefix_penalty
+        self.rhyme_multi_token_prefix_penalty = rhyme_multi_token_prefix_penalty
         self.preferred_tone_bonus = preferred_tone_bonus
         self.redup_pair_bonus = redup_pair_bonus
         self.co_binh_rescue_bonus = co_binh_rescue_bonus
@@ -727,6 +738,21 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
         delta = 0.0
         rule = self.constraints[target_slot]
 
+        # 0. Chặn bẫy nhánh tiền tố đa token (multi-token prefix trap):
+        # Khi slot hiện tại đã có các âm tiết 1-token chuẩn trong vocab BPE của PhoGPT, một subword tiền tố
+        # chưa hoàn chỉnh (`not child.is_end`, vd `" ng"` gom tổng xác suất của `ngang, ngoài, người...`)
+        # không được lấn át các từ 1-token đúng vần/luật để rồi ép mô hình rơi vào nhánh từ hiếm tách nhiều mảnh.
+        if at_slot_start and self.slot_tries[target_slot].has_single_token_word and not child.is_end:
+            delta -= (
+                self.rhyme_multi_token_prefix_penalty
+                if rule.van is not None
+                else self.multi_token_prefix_penalty
+            )
+
+        # Ưu tiên từ vựng thực sự xuất hiện trong kho 79.407 bài thơ khi đã nạp corpus thống kê
+        if at_slot_start and self.trie_bank.pos_lexicon.has_corpus_stats and child.subtree_pos_bits == 0:
+            delta -= self.unattested_in_corpus_penalty
+
         # 1. Dẫn hướng Đối Từ loại (N/V/A/O) & Đối Thanh (vị trí 1, 3) & Cứu Cô bình ngay từ đầu âm tiết
         if self.enable_parallel_guidance and at_slot_start:
             req_pos_bit = POS_BIT_MAP.get(rule.pos, 0)
@@ -735,7 +761,8 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
                     delta += self.pos_dom_bonus
                 elif child.subtree_pos_bits & req_pos_bit:
                     delta += self.pos_sec_bonus
-                elif child.subtree_pos_bits != 0 and rule.pos in ("N", "V", "A"):
+                elif rule.pos in ("N", "V", "A"):
+                    # Phạt cả nhánh lệch từ loại lẫn nhánh nằm ngoài từ điển thơ (`subtree_pos_bits == 0`)
                     delta -= self.pos_mismatch_penalty
 
             if rule.preferred_bang_trac in ("B", "T"):
@@ -1116,8 +1143,66 @@ class DuongLuatGPTGenerator:
                         n_tok += 1
                 if tid in stop_ids:
                     break
-            results.append(total_lp / max(n_tok, 1))
+            # Chuẩn hóa theo đúng 7 âm tiết cố định của câu Thất ngôn (KHÔNG chia cho n_tok để tránh
+            # các từ hiếm tách làm 2-3 subword được pha loãng mẫu số và đẩy điểm giả lên cao!)
+            results.append(total_lp / 7.0 if n_tok > 0 else 0.0)
         return results
+
+    def _score_candidates_unmasked_lm(
+        self,
+        prompt_ids_1d: torch.Tensor,
+        cand_gen_ids_list: list[list[int]],
+    ) -> Optional[list[float]]:
+        """
+        Chấm điểm độ trôi chảy ngữ nghĩa THẬT của `PhoGPT` trên phân phối logits GỐC CHƯA MASK `-inf`
+        (chuẩn hóa theo đúng 7 âm tiết/câu) chỉ với 1 lượt forward gom batch.
+        Nhờ không dùng `outputs.scores` sau mask `-inf`, bất kỳ nhánh đa token gượng ép nào (như `" ng" + "oa"`
+        sau `"đứng hiên"`) sẽ lộ rõ log-prob âm rất sâu ở subword thứ 2 và bị loại ngay khi Reranking!
+        """
+        if not cand_gen_ids_list:
+            return []
+        prompt_list = prompt_ids_1d.tolist()
+        p_len = len(prompt_list)
+        if p_len == 0:
+            return None
+
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+        full_seqs = [prompt_list + g_ids for g_ids in cand_gen_ids_list]
+        max_len = max(len(s) for s in full_seqs)
+
+        batch_ids = torch.full(
+            (len(full_seqs), max_len),
+            fill_value=pad_id,
+            dtype=torch.long,
+            device=self.device,
+        )
+        batch_attn = torch.zeros_like(batch_ids)
+        for i, seq in enumerate(full_seqs):
+            batch_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
+            batch_attn[i, : len(seq)] = 1
+
+        try:
+            with torch.no_grad():
+                try:
+                    fwd_out = self.model(input_ids=batch_ids, attention_mask=batch_attn, use_cache=False)
+                except TypeError:
+                    fwd_out = self.model(input_ids=batch_ids, attention_mask=batch_attn)
+                logits = fwd_out.logits
+        except Exception:
+            return None
+
+        scores: list[float] = []
+        for i, g_ids in enumerate(cand_gen_ids_list):
+            g_len = len(g_ids)
+            if g_len == 0:
+                scores.append(-100.0)
+                continue
+            step_logits = logits[i, p_len - 1 : p_len - 1 + g_len, :].float()
+            step_lp = torch.log_softmax(step_logits, dim=-1)
+            target_tensor = torch.tensor(g_ids, dtype=torch.long, device=logits.device)
+            sum_lp = step_lp.gather(-1, target_tensor.unsqueeze(-1)).squeeze(-1).sum().item()
+            scores.append(float(sum_lp) / 7.0)
+        return scores
 
     def generate_single_line(
         self,
@@ -1209,11 +1294,13 @@ class DuongLuatGPTGenerator:
             except (AttributeError, TypeError, ValueError):
                 outputs = self.model.generate(**encoded, **gen_kwargs, use_cache=False)
 
-        seq_scores = self._compute_sequence_lm_scores(outputs, prompt_len)
+        fallback_seq_scores = self._compute_sequence_lm_scores(outputs, prompt_len)
 
-        raw_candidates: list[tuple[str, float]] = []
+        unique_texts: list[str] = []
+        unique_gen_ids: list[list[int]] = []
+        unique_fallback_scores: list[float] = []
         seen_texts: set[str] = set()
-        for seq_tensor, sc in zip(outputs.sequences, seq_scores):
+        for seq_tensor, sc in zip(outputs.sequences, fallback_seq_scores):
             gen_ids = seq_tensor[prompt_len:].tolist()
             if self.trie_bank.newline_token_id in gen_ids:
                 gen_ids = gen_ids[: gen_ids.index(self.trie_bank.newline_token_id)]
@@ -1221,7 +1308,13 @@ class DuongLuatGPTGenerator:
             line_txt = line_txt.splitlines()[0].strip() if line_txt else ""
             if line_txt and line_txt not in seen_texts:
                 seen_texts.add(line_txt)
-                raw_candidates.append((line_txt, float(sc)))
+                unique_texts.append(line_txt)
+                unique_gen_ids.append(gen_ids)
+                unique_fallback_scores.append(float(sc))
+
+        unmasked_scores = self._score_candidates_unmasked_lm(encoded["input_ids"][0], unique_gen_ids)
+        final_lm_scores = unmasked_scores if unmasked_scores is not None else unique_fallback_scores
+        raw_candidates: list[tuple[str, float]] = list(zip(unique_texts, final_lm_scores))
 
         ranked = self._rerank_candidates(raw_candidates, rule_engine, line_idx)
         best_line = ranked[0].text if ranked else (raw_candidates[0][0] if raw_candidates else "")

@@ -77,8 +77,9 @@ Khối 1 tập trung 100% vào **ngữ nghĩa, chủ đề, hình ảnh thơ và
 ### 2.3. Khối 0 — Luật Thất Ngôn Bát Cú Đường Luật & Phép Đối 3 Chiều (Câu 3–4, Câu 5–6)
 Hệ thống thực thi đầy đủ niêm luật Thất ngôn bát cú Đường luật kết hợp **Constrained Decoding** và **3D Couplet Reranking**:
 
-1. **Hệ thống Luật cứng toàn bài (`100%` tuân thủ qua Prefix-Trie `-inf` Masking):**
-   * **Số chữ & Khổ thơ:** Đúng `8` câu × `7` âm tiết tiếng Việt hợp lệ, tự động mở khóa `\n` ngay sau chữ thứ 7.
+1. **Hệ thống Luật cứng & Từ vựng Thực tế toàn bài (`100%` tuân thủ qua Prefix-Trie `-inf` Masking):**
+   * **Kho âm tiết tiếng Việt có nghĩa (`6.612` âm tiết thực tế):** Đối chiếu trực tiếp từ 34.203 mục từ điển chuẩn `VnCoreNLP vi-vocab` và từ vựng nguyên từ `PhoBERT` (kèm lọc ngưỡng tần suất `min_jsonl_freq >= 5` trên kho thơ), loại bỏ hoàn toàn cách sinh tích Đề-các gây ra từ giả/vô nghĩa (`ngoà`, `ròa`, `thoàn`, `nhoan`...), đồng thời chặn bẫy nhánh tiền tố đa token (`multi-token prefix trap`) và chấm điểm ứng viên bằng **Unmasked PhoGPT Log-Prob chuẩn hóa theo 7 âm tiết**.
+   * **Số chữ & Khổ thơ:** Đúng `8` câu × `7` âm tiết tiếng Việt có nghĩa, tự động mở khóa `\n` ngay sau chữ thứ 7.
    * **Luật Bằng/Trắc & Niêm:** Nhất tam ngũ bất luận, nhị tứ lục phân minh; đảm bảo chuẩn 4 cặp **Niêm** (`1–8`, `2–3`, `4–5`, `6–7` cùng thanh ở chữ 2, 4, 6).
    * **Tránh các bệnh thanh điệu Đường luật:**
      * Chống **Hạ tam bình (`B–B–B`)**: Khóa cứng chữ thứ 5 là `T` ở mọi câu có chữ 6–7 là `B–B`.
