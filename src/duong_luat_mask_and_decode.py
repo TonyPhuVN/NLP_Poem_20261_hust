@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
 Module 3, 4 & 5:
-- Khối 1 (PhoGPT-Poetry Loader): Tích hợp trực tiếp trọng số QLoRA `M1_qlora/final_adapter`
-  từ `01_preprocess_poetry` -> `02_build_instructions` -> `03_train_and_eval_phogpt` trên
-  `vinai/PhoGPT-4B-Chat` (kèm bản vá `patch_phogpt_compat` cho `transformers==4.48.3` & Python 3.12/3.13).
-- Khối 0 (Prefix-Trie DFSA Constrained Decoding): Khớp chính xác ranh giới token dấu cách đầu dòng
-  sau `"### Trả lời:"` của `M1_qlora`, ép cứng 100% số chữ (7 chữ/câu × 8 câu), Bằng/Trắc, Vần & Cấm trùng vần.
-- Khối 2 (Beam Reranking & PhoBERT MLM Mask-Filling): Chấm điểm Đối Từ loại (`VnCoreNLP` POS) +
-  Đối Cấu tạo/Nguồn gốc từ (12 nhãn `phobert-final`: `DON_HV`, `GHEP_HV`, `LAY_TV`...) ở Câu 4 & 6,
-  cùng bộ điền `<mask>` sửa lỗi cục bộ bằng `vinai/phobert-base`.
+- Khối 1 (PhoGPT-Poetry Loader): Tích hợp trọng số QLoRA `M1_qlora/final_adapter` trên `vinai/PhoGPT-4B-Chat`
+  (kèm bản vá `patch_phogpt_compat` cho `transformers==4.48.3` & Python 3.12/3.13).
+- Khối 0 (Prefix-Trie DFSA Constrained Decoding + Real-Time POS/Tone/Anti-Repetition Logit Fusion):
+  * Ép cứng 100%: 7 chữ/câu × 8 câu, Bằng/Trắc (2, 4, 5, 6, 7; chống Hạ tam bình & Hạ tam trắc),
+    Độc vận Bằng, cấm trùng chữ vần, cấm lạc vận và cấm Đồng tự đối ở Câu 3-4, 5-6.
+  * Dẫn hướng mềm O(1) ngay trên từng subword của Trie: thưởng logit khớp Từ loại (`N` Danh từ /
+    `V` Động từ / `A` Tính từ / `O` Khác từ `SyllablePOSLexicon`), thưởng đảo thanh `B <-> T` ở vị trí 1 & 3,
+    thưởng ghép Từ láy đối xứng, cứu Cô bình tự động và chống lặp cụm từ liên câu.
+- Khối 2 (Multi-Task PhoBERT Reranking & PhoBERT MLM Mask-Filling):
+  * Dùng `phobert-multitask-final` (`BIO` + `POS N/V/A/O` + `Vector ngữ nghĩa 768 chiều`) xếp hạng các ứng viên
+    ở Câu 4 (đối Câu 3) và Câu 6 (đối Câu 5) theo đủ 3 tiêu chí: **Đối Thanh + Đối Từ loại + Đối Ý nghĩa**.
 """
 
 from __future__ import annotations
@@ -23,11 +26,14 @@ import torch
 from transformers import LogitsProcessor, LogitsProcessorList
 
 from duong_luat_features_and_rules import (
+    POS_BIT_MAP,
     DuongLuatRuleEngine,
     LineAnalysis,
     PoetryFeatureExtractor,
     SlotConstraint,
+    SyllablePOSLexicon,
     build_standard_vietnamese_syllables,
+    compute_couplet_semantic_similarity,
     detect_tu_lay_pair,
     ensure_phogpt_lora_adapter,
     is_valid_vietnamese_syllable,
@@ -35,6 +41,9 @@ from duong_luat_features_and_rules import (
     tach_tieng,
     tach_tieng_giu_hoa,
 )
+
+
+TONE_BIT_MAP: dict[str, int] = {"B": 1, "T": 2}
 
 
 # ==============================================================================
@@ -49,11 +58,6 @@ def mask_violating_positions(
     check_parallel_pos: bool = False,
     use_word_segmentation_underscore: bool = False,
 ) -> dict[str, Any]:
-    """
-    Kiểm tra 1 câu 7 chữ ứng viên ở vị trí `line_idx` (1..8).
-    Chỉ thay đúng những tiếng vi phạm luật (sai B/T, lệch vần, lạc vận, trùng chữ vần)
-    bằng `mask_token`, giữ nguyên các tiếng đã hợp lệ.
-    """
     val = rule_engine.validate_line(
         line_idx=line_idx,
         cau=cau,
@@ -93,8 +97,8 @@ def mask_violating_positions(
 
 class MaskedLMConstraintFiller:
     """
-    Điền lại các vị trí `<mask>` / `[MASK]` bằng mô hình Masked LM (`vinai/phobert-base`
-    hoặc `vinai/phobert-base-v2`), kết hợp bộ lọc ràng buộc luật Đường luật.
+    Điền lại các vị trí `<mask>` / `[MASK]` bằng mô hình Masked LM (`vinai/phobert-base`),
+    kết hợp bộ lọc ràng buộc luật Đường luật (Bằng/Trắc, Vần, Không trùng vần, khớp POS N/V/A/O & Từ láy).
     """
 
     def __init__(
@@ -104,21 +108,34 @@ class MaskedLMConstraintFiller:
         device: Optional[str] = None,
         top_k_candidates: int = 300,
     ):
-        from transformers import AutoModelForMaskedLM, AutoTokenizer
+        from transformers import AutoConfig, AutoModelForMaskedLM, AutoTokenizer
 
-        self.model_name = model_name_or_path
+        resolved_model = model_name_or_path
+        try:
+            cfg = AutoConfig.from_pretrained(resolved_model)
+            archs = getattr(cfg, "architectures", None) or []
+            if any("TokenClassification" in a for a in archs) and not any("MaskedLM" in a for a in archs):
+                print(
+                    f"[Cảnh báo] '{resolved_model}' là checkpoint TokenClassification (không có trọng số lm_head cho MLM). "
+                    "Tự động chuyển sang 'vinai/phobert-base' để dùng đúng lm_head pretrained!"
+                )
+                resolved_model = "vinai/phobert-base"
+        except Exception:
+            pass
+
+        self.model_name = resolved_model
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        use_fast = "phobert" not in model_name_or_path.lower() and not os.path.exists(
-            os.path.join(model_name_or_path, "bpe.codes")
+        use_fast = "phobert" not in resolved_model.lower() and not os.path.exists(
+            os.path.join(resolved_model, "bpe.codes")
         )
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=use_fast)
-        self.model = AutoModelForMaskedLM.from_pretrained(model_name_or_path).to(self.device)
+        self.tokenizer = AutoTokenizer.from_pretrained(resolved_model, use_fast=use_fast)
+        self.model = AutoModelForMaskedLM.from_pretrained(resolved_model).to(self.device)
         self.model.eval()
         self.extractor = extractor or PoetryFeatureExtractor(use_vncorenlp=False)
         self.top_k = top_k_candidates
 
         if self.tokenizer.mask_token is None:
-            raise ValueError(f"Tokenizer '{model_name_or_path}' không hỗ trợ mask_token cho MLM.")
+            raise ValueError(f"Tokenizer '{resolved_model}' không hỗ trợ mask_token cho MLM.")
         self.mask_token: str = self.tokenizer.mask_token
         self.mask_token_id: int = self.tokenizer.mask_token_id
 
@@ -193,12 +210,16 @@ class MaskedLMConstraintFiller:
                 top_probs, top_ids = torch.topk(probs[seq_pos], k=k)
 
                 slot_best: Optional[tuple[float, str]] = None
+                checked_pos_count = 0
                 for p_val, tid in zip(top_probs.cpu().tolist(), top_ids.cpu().tolist()):
                     cand_syl = self._clean_candidate_token(tid)
                     if cand_syl is None or rule.check_syllable(cand_syl):
                         continue
 
                     score = float(p_val)
+                    if rule.preferred_bang_trac and phan_tich_tieng(cand_syl)["bang_trac"] == rule.preferred_bang_trac:
+                        score *= 1.4
+
                     if rule.require_tu_lay:
                         matched_redup = False
                         if slot_1based > 1 and (slot_1based - 1) not in remaining_slots:
@@ -210,12 +231,17 @@ class MaskedLMConstraintFiller:
                         if matched_redup:
                             score *= 2.5
 
-                    if rule.pos != "ANY":
+                    if rule.pos in POS_BIT_MAP and checked_pos_count < 25:
+                        checked_pos_count += 1
                         trial_words = list(current_words)
                         trial_words[slot_1based - 1] = cand_syl
-                        trial_feat = self.extractor.extract(" ".join(trial_words), require_7_syllables=True)
+                        trial_feat = self.extractor.extract(
+                            " ".join(trial_words),
+                            require_7_syllables=True,
+                            return_embeddings=False,
+                        )
                         cand_pos = trial_feat.syllables[slot_1based - 1].pos
-                        if cand_pos != "ANY" and cand_pos != rule.pos:
+                        if cand_pos != rule.pos:
                             continue
 
                     slot_best = (score, cand_syl)
@@ -265,14 +291,10 @@ class MaskedLMConstraintFiller:
 
 # ==============================================================================
 # PHẦN 4: NẠP TRỌNG SỐ KHỐI 1 (`vinai/PhoGPT-4B-Chat` + `M1_qlora/final_adapter`)
-#         ĐỒNG BỘ 100% VỚI NOTEBOOK `03_train_and_eval_phogpt.ipynb` CỦA NHÓM
 # ==============================================================================
 
 def patch_phogpt_compat(local_dir: str) -> None:
-    """
-    Vá tương thích PhoGPT (MPT + ALiBi) trên `transformers==4.48.3` và Python 3.12/3.13
-    (đồng bộ chính xác từ `training/train_sft.py` & `inference/generate.py` của nhóm).
-    """
+    """Vá tương thích PhoGPT (MPT + ALiBi) trên `transformers==4.48.3` và Python 3.12/3.13."""
     import transformers.models.llama.modeling_llama as llama_mod
     from transformers.dynamic_module_utils import HF_MODULES_CACHE
 
@@ -300,15 +322,6 @@ def load_phogpt_poetry_model(
     auto_download_adapter: bool = True,
     load_in_4bit: bool = True,
 ) -> tuple[Any, Any, Optional[str]]:
-    """
-    Nạp mô hình Khối 1 (`vinai/PhoGPT-4B-Chat`) kèm trọng số QLoRA `M1_qlora/final_adapter`
-    đã fine-tune trong `PhoGPT-Poetry`:
-    - Tự động tải `vinai/PhoGPT-4B-Chat` về `local_model_dir` bằng `snapshot_download` và áp bản vá
-      `patch_phogpt_compat` để chạy ổn định trên Google Colab Python 3.13 + `transformers==4.48.3`.
-    - Tự động tìm hoặc tải `M1_qlora/final_adapter` từ Google Drive của nhóm.
-    - Mặc định lượng tử hóa 4-bit NF4 (~3.2 GB VRAM) để chạy song song cùng `phobert-final` và `VnCoreNLP`
-      trên một GPU T4 15GB duy nhất.
-    """
     from huggingface_hub import snapshot_download
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
@@ -373,16 +386,23 @@ def load_phogpt_poetry_model(
 
 
 # ==============================================================================
-# PHẦN 5: PREFIX-TRIE (DFSA) CONSTRAINED DECODING (KHỐI 0)
+# PHẦN 5: PREFIX-TRIE (DFSA) CONSTRAINED DECODING + REAL-TIME POS/TONE LOGIT FUSION
 # ==============================================================================
 
 class TrieNode:
-    """Nút trạng thái trong cây tiền tố DFSA trên không gian `token_id`."""
-    __slots__ = ("children", "is_end")
+    """
+    Nút trạng thái trong cây tiền tố DFSA trên không gian `token_id`, tích hợp sẵn bitmask O(1)
+    cho Từ loại (`N=1, V=2, A=4, O=8`) và Thanh điệu (`B=1, T=2`) của toàn bộ cây con bên dưới.
+    """
+    __slots__ = ("children", "is_end", "syllable", "subtree_pos_bits", "subtree_dom_pos_bits", "subtree_tone_bits")
 
     def __init__(self) -> None:
         self.children: dict[int, TrieNode] = {}
         self.is_end: bool = False
+        self.syllable: Optional[str] = None
+        self.subtree_pos_bits: int = 0
+        self.subtree_dom_pos_bits: int = 0
+        self.subtree_tone_bits: int = 0
 
 
 class SyllableTrie:
@@ -392,33 +412,48 @@ class SyllableTrie:
         self.root = TrieNode()
         self.num_sequences: int = 0
 
-    def insert(self, token_ids: list[int]) -> None:
+    def insert(
+        self,
+        token_ids: list[int],
+        syllable: Optional[str] = None,
+        pos_bits: int = 0,
+        dom_pos_bit: int = 0,
+        tone_bit: int = 0,
+    ) -> None:
         if not token_ids:
             return
         node = self.root
+        node.subtree_pos_bits |= pos_bits
+        node.subtree_dom_pos_bits |= dom_pos_bit
+        node.subtree_tone_bits |= tone_bit
         for tid in token_ids:
             nxt = node.children.get(tid)
             if nxt is None:
                 nxt = TrieNode()
                 node.children[tid] = nxt
             node = nxt
+            node.subtree_pos_bits |= pos_bits
+            node.subtree_dom_pos_bits |= dom_pos_bit
+            node.subtree_tone_bits |= tone_bit
         node.is_end = True
+        if syllable is not None:
+            node.syllable = syllable
         self.num_sequences += 1
 
 
 class SyllableTrieBank:
     """
-    Ngân hàng Prefix-Trie tiền xử lý theo chính Tokenizer của `PhoGPT-4B-Chat`:
-    - `bos=True` (`"a\\n" + syl`): dùng khi prompt kết thúc bằng ký tự xuống dòng `\\n`.
-    - `bos=False` (`"a " + syl` -> bắt đầu bằng dấu cách `" "` + âm tiết chữ thường):
-      dùng cho các tiếng giữa câu (2..7) VÀ dùng cho cả tiếng thứ 1 khi prompt kết thúc bằng
-      `"### Trả lời:"` (khớp chính xác 100% với `tokenizer.encode(" " + output)` của `M1_qlora`!).
+    Ngân hàng Prefix-Trie tiền xử lý theo chính Tokenizer của `PhoGPT-4B-Chat`, tích hợp
+    `SyllablePOSLexicon` (học từ `poems_clean_bio_pos_vncorenlp.jsonl`) để gán nhãn bitmask
+    Danh từ (`N`) / Động từ (`V`) / Tính từ (`A`) / Khác (`O`) lên từng nhánh subword.
     """
 
     def __init__(
         self,
         tokenizer: Any,
         syllables: Optional[list[str]] = None,
+        pos_lexicon: Optional[SyllablePOSLexicon] = None,
+        bio_pos_jsonl_path: Optional[str] = None,
         harvest_from_tokenizer: bool = True,
         max_tokens_per_syllable: Optional[int] = None,
         allow_capitalized_bos: bool = True,
@@ -426,6 +461,7 @@ class SyllableTrieBank:
         self.tokenizer = tokenizer
         self.max_tokens_per_syllable = max_tokens_per_syllable
         self.allow_capitalized_bos = allow_capitalized_bos
+        self.pos_lexicon = pos_lexicon or SyllablePOSLexicon(bio_pos_jsonl_path=bio_pos_jsonl_path)
 
         base_syllables = set(syllables or build_standard_vietnamese_syllables())
         if harvest_from_tokenizer:
@@ -443,6 +479,7 @@ class SyllableTrieBank:
 
         self._bos_seqs: dict[str, list[list[int]]] = {}
         self._mid_seqs: dict[str, list[list[int]]] = {}
+        self._syl_meta: dict[str, tuple[int, int, int]] = {}  # syl -> (pos_bits, dom_pos_bit, tone_bit)
         self.by_tone: dict[str, list[str]] = {"ANY": [], "B": [], "T": []}
         self.by_rime_and_tone: dict[tuple[str, str], list[str]] = {}
 
@@ -456,6 +493,10 @@ class SyllableTrieBank:
 
             if not b_seqs and not m_seqs:
                 continue
+
+            p_bits, dom_bit = self.pos_lexicon.get_pos_bits(syl)
+            t_bit = TONE_BIT_MAP.get(bt, 0)
+            self._syl_meta[syl] = (p_bits, dom_bit, t_bit)
 
             self._bos_seqs[syl] = b_seqs
             self._mid_seqs[syl] = m_seqs
@@ -533,8 +574,15 @@ class SyllableTrieBank:
                 continue
             if forbid_van and phan_tich_tieng(syl)["van"] == forbid_van:
                 continue
+            p_bits, dom_bit, t_bit = self._syl_meta.get(syl, (0, 0, 0))
             for seq in seq_map.get(syl, ()):
-                trie.insert(seq)
+                trie.insert(
+                    seq,
+                    syllable=syl,
+                    pos_bits=p_bits,
+                    dom_pos_bit=dom_bit,
+                    tone_bit=t_bit,
+                )
         return trie
 
     def get_slot_trie(self, constraint: SlotConstraint, bos: bool) -> SyllableTrie:
@@ -574,11 +622,23 @@ class SyllableTrieBank:
 
 class DuongLuatTrieLogitsProcessor(LogitsProcessor):
     """
-    `LogitsProcessor` thực thi Hard Constraints của Khối 0 ngay trên Semantic Logits của `PhoGPT-4B-Chat + M1_qlora`:
-    - Khi `first_syllable_has_leading_space=True` (prompt kết thúc bằng `"### Trả lời:"`), tiếng thứ 1
-      dùng `bos=False` (`" " + âm_tiết_chữ_thường`) khớp chính xác với cách `M1_qlora` được huấn luyện!
-    - Mở khóa cả `newline_token_id` lẫn `eos_token_id` ngay khi kết thúc âm tiết thứ 7.
+    `LogitsProcessor` kết hợp **Hard Prosodic Masking (`-inf`)** và **Real-Time Logit Fusion (`+bonus / -penalty`)**:
+    1. Hard Constraints (`-inf`): Đúng 7 chữ + `\\n`, đúng B/T ở 2-4-5-6-7 (chống Hạ tam bình & Hạ tam trắc),
+       đúng Vần Bằng, không trùng chữ vần, không lạc vận và cấm Đồng tự đối tại cùng vị trí ở Câu 3-4, 5-6.
+    2. Soft Logit Fusion O(1):
+       - **Đối Từ loại (`N` / `V` / `A` / `O`)** ở Câu 4 & Câu 6 ngay từ subword đầu tiên dựa trên `subtree_pos_bits`.
+       - **Đối Thanh (`B <-> T`)** ở vị trí 1 & 3 của Câu 4 & Câu 6 dựa trên `subtree_tone_bits`.
+       - **Đối Từ láy** khi ghép với âm tiết liền trước tạo thành cặp từ láy hợp lệ.
+       - **Cứu Cô bình tự động** ở vị trí 5 khi câu dạng `2=T, 4=B, 6=T, 7=B` có chữ thứ 3 là `T`.
+       - **Chống lặp ngữ cảnh** (bigram, đầu câu, cùng cột và nội câu).
     """
+
+    SOFT_FUNCTION_WORDS: frozenset[str] = frozenset(
+        {
+            "một", "trong", "trên", "dưới", "bên", "qua", "về", "với", "như", "mà",
+            "còn", "đã", "vẫn", "không", "chẳng", "của", "từ", "nơi", "theo", "giữa",
+        }
+    )
 
     def __init__(
         self,
@@ -586,14 +646,68 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
         constraints: list[SlotConstraint],
         trie_bank: SyllableTrieBank,
         first_syllable_has_leading_space: bool = True,
+        prev_lines_syllables: Optional[list[list[str]]] = None,
+        enable_anti_repetition: bool = True,
+        enable_parallel_guidance: bool = True,
+        pos_dom_bonus: float = 2.0,
+        pos_sec_bonus: float = 0.9,
+        pos_mismatch_penalty: float = 1.4,
+        preferred_tone_bonus: float = 1.6,
+        redup_pair_bonus: float = 2.6,
+        co_binh_rescue_bonus: float = 1.8,
+        bigram_repeat_penalty: float = 12.0,
+        first_word_repeat_penalty: float = 4.5,
+        same_slot_repeat_penalty: float = 3.2,
+        intra_line_repeat_penalty: float = 5.5,
+        context_word_penalty: float = 1.6,
     ):
         if len(constraints) != 7:
             raise ValueError("Thất ngôn bát cú cần đúng 7 SlotConstraint cho mỗi câu.")
         self.prompt_len = prompt_len
+        self.constraints = constraints
         self.trie_bank = trie_bank
         self.newline_id = trie_bank.newline_token_id
         self.eos_id = trie_bank.eos_token_id
         self.stop_ids = {self.newline_id, self.eos_id}
+
+        self.enable_anti_repetition = enable_anti_repetition
+        self.enable_parallel_guidance = enable_parallel_guidance
+        self.pos_dom_bonus = pos_dom_bonus
+        self.pos_sec_bonus = pos_sec_bonus
+        self.pos_mismatch_penalty = pos_mismatch_penalty
+        self.preferred_tone_bonus = preferred_tone_bonus
+        self.redup_pair_bonus = redup_pair_bonus
+        self.co_binh_rescue_bonus = co_binh_rescue_bonus
+
+        self.bigram_repeat_penalty = bigram_repeat_penalty
+        self.first_word_repeat_penalty = first_word_repeat_penalty
+        self.same_slot_repeat_penalty = same_slot_repeat_penalty
+        self.intra_line_repeat_penalty = intra_line_repeat_penalty
+        self.context_word_penalty = context_word_penalty
+
+        # Kiểm tra mẫu câu có nguy cơ phạm Cô bình (2=T, 4=B, 6=T, 7=B)
+        self._is_co_binh_pattern = (
+            constraints[1].bang_trac == "T"
+            and constraints[3].bang_trac == "B"
+            and constraints[5].bang_trac == "T"
+            and constraints[6].bang_trac == "B"
+        )
+
+        self.prev_first_words: set[str] = set()
+        self.prev_bigrams: set[tuple[str, str]] = set()
+        self.prev_word_counts: dict[str, int] = {}
+        self.prev_slot_words: dict[int, set[str]] = {i: set() for i in range(7)}
+
+        for line_syls in prev_lines_syllables or []:
+            low_syls = [w.lower() for w in line_syls]
+            if low_syls:
+                self.prev_first_words.add(low_syls[0])
+            for pos_i, w in enumerate(low_syls[:7]):
+                self.prev_word_counts[w] = self.prev_word_counts.get(w, 0) + 1
+                self.prev_slot_words[pos_i].add(w)
+            for a, b in zip(low_syls, low_syls[1:]):
+                self.prev_bigrams.add((a, b))
+
         self.slot_tries: list[SyllableTrie] = [
             trie_bank.get_slot_trie(
                 c,
@@ -602,35 +716,144 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
             for idx, c in enumerate(constraints)
         ]
 
-    def _allowed_next_tokens(self, generated_ids: list[int]) -> list[int]:
+    def _compute_node_logit_delta(
+        self,
+        target_slot: int,
+        child: TrieNode,
+        completed_syls: list[str],
+        at_slot_start: bool,
+    ) -> float:
+        """Tính tổng điểm thưởng/phạt logit (dương = thưởng Đối, âm = phạt lặp) cho nhánh `child`."""
+        delta = 0.0
+        rule = self.constraints[target_slot]
+
+        # 1. Dẫn hướng Đối Từ loại (N/V/A/O) & Đối Thanh (vị trí 1, 3) & Cứu Cô bình ngay từ đầu âm tiết
+        if self.enable_parallel_guidance and at_slot_start:
+            req_pos_bit = POS_BIT_MAP.get(rule.pos, 0)
+            if req_pos_bit:
+                if child.subtree_dom_pos_bits & req_pos_bit:
+                    delta += self.pos_dom_bonus
+                elif child.subtree_pos_bits & req_pos_bit:
+                    delta += self.pos_sec_bonus
+                elif child.subtree_pos_bits != 0 and rule.pos in ("N", "V", "A"):
+                    delta -= self.pos_mismatch_penalty
+
+            if rule.preferred_bang_trac in ("B", "T"):
+                pref_bit = TONE_BIT_MAP[rule.preferred_bang_trac]
+                if child.subtree_tone_bits == pref_bit:
+                    delta += self.preferred_tone_bonus
+
+            # Cứu Cô bình ở vị trí thứ 5 (target_slot == 4) nếu chữ thứ 3 (completed_syls[2]) là Trắc
+            if (
+                self._is_co_binh_pattern
+                and target_slot == 4
+                and rule.bang_trac == "ANY"
+                and len(completed_syls) >= 3
+                and phan_tich_tieng(completed_syls[2])["bang_trac"] == "T"
+            ):
+                if child.subtree_tone_bits == TONE_BIT_MAP["B"]:
+                    delta += self.co_binh_rescue_bonus
+
+        # 2. Thưởng Từ láy & Phạt chống lặp khi nhánh `child` kết thúc một âm tiết cụ thể
+        if child.is_end and child.syllable and not child.children:
+            word = child.syllable
+            prev_in_line = completed_syls[-1] if completed_syls else None
+
+            if (
+                self.enable_parallel_guidance
+                and rule.require_tu_lay
+                and target_slot > 0
+                and self.constraints[target_slot - 1].require_tu_lay
+                and prev_in_line is not None
+            ):
+                if detect_tu_lay_pair(prev_in_line, word, is_segmented_word=True):
+                    delta += self.redup_pair_bonus
+
+            if self.enable_anti_repetition:
+                pen = 0.0
+                if target_slot == 0 and word in self.prev_first_words:
+                    pen += self.first_word_repeat_penalty
+
+                if prev_in_line is not None:
+                    pair = (prev_in_line, word)
+                    if pair in self.prev_bigrams:
+                        pen += self.bigram_repeat_penalty
+                    elif any(
+                        completed_syls[k] == prev_in_line and completed_syls[k + 1] == word
+                        for k in range(len(completed_syls) - 1)
+                    ):
+                        pen += self.bigram_repeat_penalty
+
+                if word in completed_syls:
+                    if prev_in_line == word and completed_syls.count(word) == 1:
+                        pen += 0.6
+                    else:
+                        pen += self.intra_line_repeat_penalty
+
+                if word in self.prev_slot_words.get(target_slot, ()):
+                    pen += self.same_slot_repeat_penalty
+
+                prev_cnt = self.prev_word_counts.get(word, 0)
+                if prev_cnt > 0:
+                    unit = 0.35 if word in self.SOFT_FUNCTION_WORDS else self.context_word_penalty
+                    pen += unit * min(prev_cnt, 4)
+
+                delta -= pen
+
+        return delta
+
+    def _allowed_next_tokens_and_deltas(self, generated_ids: list[int]) -> tuple[list[int], dict[int, float]]:
         syl_idx = 0
-        node = self.slot_tries[0].root
+        cur_root = self.slot_tries[0].root
+        node = cur_root
+        completed_syls: list[str] = []
 
         for tid in generated_ids:
             if tid in self.stop_ids:
-                return [self.newline_id]
+                return [self.newline_id], {}
 
             nxt_in_word = node.children.get(tid)
             if nxt_in_word is not None:
                 node = nxt_in_word
             elif node.is_end and syl_idx < 6:
+                if node.syllable is not None:
+                    completed_syls.append(node.syllable)
                 syl_idx += 1
-                nxt_word_root = self.slot_tries[syl_idx].root
-                nxt_node = nxt_word_root.children.get(tid)
+                cur_root = self.slot_tries[syl_idx].root
+                nxt_node = cur_root.children.get(tid)
                 if nxt_node is None:
-                    return [self.newline_id]
+                    return [self.newline_id], {}
                 node = nxt_node
             else:
-                return [self.newline_id]
+                return [self.newline_id], {}
 
-        allowed: set[int] = set(node.children.keys())
+        allowed: set[int] = set()
+        deltas: dict[int, float] = {}
+        at_cur_root = (node is cur_root)
+
+        # 1. Các token tiếp nối trong âm tiết hiện tại `syl_idx`
+        for tid, child in node.children.items():
+            allowed.add(tid)
+            d = self._compute_node_logit_delta(syl_idx, child, completed_syls, at_slot_start=at_cur_root)
+            if d != 0.0:
+                deltas[tid] = d
+
+        # 2. Nếu âm tiết hiện tại đã hoàn tất, mở khóa sang âm tiết kế tiếp `syl_idx + 1` (hoặc `\n` ở chữ thứ 7)
         if node.is_end:
             if syl_idx < 6:
-                allowed.update(self.slot_tries[syl_idx + 1].root.children.keys())
+                next_completed = completed_syls + ([node.syllable] if node.syllable is not None else [])
+                next_root = self.slot_tries[syl_idx + 1].root
+                for tid, child in next_root.children.items():
+                    allowed.add(tid)
+                    d = self._compute_node_logit_delta(syl_idx + 1, child, next_completed, at_slot_start=True)
+                    if d != 0.0:
+                        deltas[tid] = max(deltas[tid], d) if tid in deltas else d
             else:
                 allowed.add(self.newline_id)
 
-        return list(allowed) if allowed else [self.newline_id]
+        if not allowed:
+            return [self.newline_id], {}
+        return list(allowed), deltas
 
     def __call__(
         self,
@@ -640,13 +863,21 @@ class DuongLuatTrieLogitsProcessor(LogitsProcessor):
         masked_scores = torch.full_like(scores, float("-inf"))
         for batch_i in range(input_ids.shape[0]):
             gen_ids = input_ids[batch_i, self.prompt_len :].tolist()
-            allowed_ids = self._allowed_next_tokens(gen_ids)
+            allowed_ids, deltas = self._allowed_next_tokens_and_deltas(gen_ids)
             masked_scores[batch_i, allowed_ids] = scores[batch_i, allowed_ids]
+            if deltas:
+                adj_ids = list(deltas.keys())
+                adj_vals = torch.tensor(
+                    [deltas[tid] for tid in adj_ids],
+                    dtype=masked_scores.dtype,
+                    device=masked_scores.device,
+                )
+                masked_scores[batch_i, adj_ids] = masked_scores[batch_i, adj_ids] + adj_vals
         return masked_scores
 
 
 # ==============================================================================
-# PHẦN 6: BỘ SINH THƠ TÍCH HỢP 3 KHỐI (KHỐI 1 PHOGPT M1 + KHỐI 2 PHOBERT + KHỐI 0 TRIE)
+# PHẦN 6: BỘ SINH THƠ TÍCH HỢP 3 KHỐI (PHOGPT M1 + MULTI-TASK PHOBERT + PREFIX-TRIE)
 # ==============================================================================
 
 @dataclass
@@ -654,7 +885,10 @@ class CandidateLineScore:
     text: str
     total_score: float
     lm_score: float
+    tone_opposition_ratio: float
     pos_match_ratio: float
+    content_nva_ratio: float
+    semantic_parallel_score: float
     bio_match_ratio: float
     morph_match_ratio: float
     origin_match_ratio: float
@@ -664,13 +898,12 @@ class CandidateLineScore:
 
 class DuongLuatGPTGenerator:
     """
-    Hệ thống tích hợp hoàn chỉnh theo đúng kiến trúc 3 khối của nhóm (Mục 12 `plan.md`):
-    - **Khối 1 (`PhoGPT-4B-Chat + M1_qlora/final_adapter`):** Sinh phân phối ngữ nghĩa giàu hình ảnh
-      theo prompt Dạng B (Câu 1) và Dạng C (`Ngữ cảnh:` chữ thường ở Câu 2..8).
-    - **Khối 0 (`DuongLuatRuleEngine + DuongLuatTrieLogitsProcessor`):** Áp ràng buộc cứng DFSA
-      đúng 7 tiếng/câu × 8 câu, đúng luật Bằng/Trắc, chống Hạ tam bình, đúng Vần & không trùng chữ vần.
-    - **Khối 2 (`PoetryFeatureExtractor`: `phobert-final` 12 nhãn BIO + `VnCoreNLP` POS):**
-      Reranking chọn câu đối chuẩn nhất ở Câu 4 (đối Câu 3) và Câu 6 (đối Câu 5).
+    Hệ thống sinh thơ Thất ngôn bát cú Đường luật kết hợp trọn vẹn 3 Khối:
+    - **Khối 1 (`PhoGPT-4B-Chat + M1_qlora/final_adapter`):** Sinh ngữ nghĩa theo mạch Đề - Thực - Luận - Kết.
+    - **Khối 0 (`DuongLuatRuleEngine + DuongLuatTrieLogitsProcessor`):** Ép cứng niêm luật & dẫn hướng
+      từ loại `N/V/A/O` + đảo thanh `B <-> T` ngay trên từng bước giải mã.
+    - **Khối 2 (`MultiTaskPhoBERTForTokenClassification`: `BIO` + `POS N/V/A/O` + `768d Embeddings`):**
+      Chấm điểm Reranking trên 3 trụ cột Đối ở Câu 3-4 và 5-6 (**Đối Thanh + Đối Từ loại + Đối Ý nghĩa**).
     """
 
     def __init__(
@@ -687,7 +920,10 @@ class DuongLuatGPTGenerator:
         self.tokenizer = gpt_tokenizer
         self.device = device or str(next(gpt_model.parameters()).device)
         self.extractor = extractor or PoetryFeatureExtractor(use_vncorenlp=False)
-        self.trie_bank = trie_bank or SyllableTrieBank(gpt_tokenizer)
+        self.trie_bank = trie_bank or SyllableTrieBank(
+            gpt_tokenizer,
+            pos_lexicon=self.extractor.pos_lexicon,
+        )
         self.mlm_filler = mlm_filler
         self.chat_format = chat_format
 
@@ -702,30 +938,59 @@ class DuongLuatGPTGenerator:
     ) -> list[CandidateLineScore]:
         constraints = rule_engine.get_line_constraints(line_idx)
         prev_words: set[str] = set()
+        prev_first_words: set[str] = set()
+        prev_bigrams: set[tuple[str, str]] = set()
         for prev_analysis in rule_engine.lines.values():
-            prev_words.update(s.tieng for s in prev_analysis.syllables)
+            p_syls = [s.tieng for s in prev_analysis.syllables]
+            prev_words.update(p_syls)
+            if p_syls:
+                prev_first_words.add(p_syls[0])
+            for a, b in zip(p_syls, p_syls[1:]):
+                prev_bigrams.add((a, b))
 
+        soft_fn_words = DuongLuatTrieLogitsProcessor.SOFT_FUNCTION_WORDS
         is_parallel_line = line_idx in (4, 6) and (line_idx - 1) in rule_engine.lines
+        prev_couplet_line = rule_engine.lines.get(line_idx - 1) if is_parallel_line else None
         scored: list[CandidateLineScore] = []
 
         for text, lm_logprob in candidates:
             try:
-                analysis = self.extractor.extract(text, require_7_syllables=True)
+                analysis = self.extractor.extract(
+                    text,
+                    require_7_syllables=True,
+                    return_embeddings=is_parallel_line,
+                )
             except ValueError:
                 continue
 
+            hard_valid = all(
+                not rule.check_syllable(feat.tieng)
+                for feat, rule in zip(analysis.syllables, constraints)
+            )
+
+            tone_opp_hits = 0
             pos_hits = pos_total = 0
+            nva_hits = nva_total = 0
             bio_hits = bio_total = 0
             morph_hits = morph_total = 0
             orig_hits = orig_total = 0
             tl_hits = tl_total = 0
+            sem_score = 0.0
+            same_slot_repeats = 0
 
-            if is_parallel_line:
-                for feat, rule in zip(analysis.syllables, constraints):
-                    if rule.pos != "ANY":
+            if is_parallel_line and prev_couplet_line is not None:
+                for idx_0, (feat, rule) in enumerate(zip(analysis.syllables, constraints)):
+                    prev_feat = prev_couplet_line.syllables[idx_0]
+                    if feat.bang_trac != prev_feat.bang_trac:
+                        tone_opp_hits += 1
+                    if rule.pos in POS_BIT_MAP:
                         pos_total += 1
                         if feat.pos == rule.pos:
                             pos_hits += 1
+                        if rule.pos in ("N", "V", "A"):
+                            nva_total += 1
+                            if feat.pos == rule.pos:
+                                nva_hits += 1
                     if rule.word_bio != "ANY":
                         bio_total += 1
                         if feat.word_bio == rule.word_bio:
@@ -743,36 +1008,67 @@ class DuongLuatGPTGenerator:
                         if feat.is_tu_lay:
                             tl_hits += 1
 
+                sem_info = compute_couplet_semantic_similarity(prev_couplet_line, analysis)
+                sem_score = sem_info["semantic_score"]
+                same_slot_repeats = int(sem_info["same_slot_repeats"])
+
+            tone_opp_ratio = (tone_opp_hits / 7.0) if is_parallel_line else 1.0
             pos_ratio = (pos_hits / pos_total) if pos_total else 1.0
+            nva_ratio = (nva_hits / nva_total) if nva_total else pos_ratio
             bio_ratio = (bio_hits / bio_total) if bio_total else 1.0
             morph_ratio = (morph_hits / morph_total) if morph_total else 1.0
             orig_ratio = (orig_hits / orig_total) if orig_total else 1.0
             tl_ratio = (tl_hits / tl_total) if tl_total else 1.0
 
             cur_syls = [s.tieng for s in analysis.syllables]
-            intra_repeats = 7 - len(set(cur_syls))
-            if any(s.tu_lay_type == "lay_toan_bo" for s in analysis.syllables):
-                intra_repeats = max(0, intra_repeats - 1)
-            inter_repeats = sum(1 for w in cur_syls if w in prev_words)
-            rep_pen = 0.6 * intra_repeats + 0.25 * inter_repeats
+            adj_same = sum(1 for a, b in zip(cur_syls, cur_syls[1:]) if a == b)
+            intra_repeats = max(0, (7 - len(set(cur_syls))) - min(adj_same, 1))
+            inter_content_repeats = sum(
+                1 for w in cur_syls if w in prev_words and w not in soft_fn_words
+            )
+            inter_fn_repeats = sum(
+                1 for w in cur_syls if w in prev_words and w in soft_fn_words
+            )
+            bigram_overlaps = sum(
+                1 for a, b in zip(cur_syls, cur_syls[1:]) if (a, b) in prev_bigrams
+            )
+            first_word_overlap = 1.0 if (cur_syls and cur_syls[0] in prev_first_words) else 0.0
 
+            rep_pen = (
+                1.6 * intra_repeats
+                + 0.65 * inter_content_repeats
+                + 0.15 * inter_fn_repeats
+                + 3.0 * bigram_overlaps
+                + 1.5 * first_word_overlap
+                + 4.0 * same_slot_repeats
+            )
+
+            # Thưởng mạnh đủ 3 chiều ở Câu 4 (đối Câu 3) & Câu 6 (đối Câu 5):
+            # 1. Đối Thanh (tone_opp_ratio) + 2. Đối Từ loại (N/V/A/O + BIO Đơn/Ghép/Láy × HV/TV) + 3. Đối Ý nghĩa (sem_score)
             parallel_bonus = (
-                1.4 * pos_ratio
-                + 0.7 * bio_ratio
-                + 1.2 * morph_ratio
-                + 0.8 * orig_ratio
+                1.4 * tone_opp_ratio
+                + 1.8 * pos_ratio
+                + 1.6 * nva_ratio
+                + 2.2 * sem_score
+                + 0.8 * bio_ratio
+                + 1.0 * morph_ratio
+                + 0.7 * orig_ratio
                 + 1.6 * tl_ratio
                 if is_parallel_line
                 else 0.0
             )
-            total = lm_logprob + parallel_bonus - rep_pen
+            validity_pen = 0.0 if hard_valid else 10.0
+            total = lm_logprob + parallel_bonus - rep_pen - validity_pen
 
             scored.append(
                 CandidateLineScore(
                     text=" ".join(s.tieng for s in analysis.syllables),
                     total_score=total,
                     lm_score=lm_logprob,
+                    tone_opposition_ratio=tone_opp_ratio,
                     pos_match_ratio=pos_ratio,
+                    content_nva_ratio=nva_ratio,
+                    semantic_parallel_score=sem_score,
                     bio_match_ratio=bio_ratio,
                     morph_match_ratio=morph_ratio,
                     origin_match_ratio=orig_ratio,
@@ -784,6 +1080,45 @@ class DuongLuatGPTGenerator:
         scored.sort(key=lambda x: x.total_score, reverse=True)
         return scored
 
+    def _compute_sequence_lm_scores(
+        self,
+        outputs: Any,
+        prompt_len: int,
+    ) -> list[float]:
+        if getattr(outputs, "sequences_scores", None) is not None:
+            return [float(x) for x in outputs.sequences_scores.cpu().tolist()]
+
+        step_scores = getattr(outputs, "scores", None)
+        n_seqs = outputs.sequences.shape[0]
+        if not step_scores:
+            return [0.0] * n_seqs
+
+        stop_ids = {self.trie_bank.newline_token_id, self.trie_bank.eos_token_id}
+        pad_id = self.tokenizer.pad_token_id
+        results: list[float] = []
+
+        for i in range(n_seqs):
+            gen_ids = outputs.sequences[i, prompt_len:].tolist()
+            total_lp = 0.0
+            n_tok = 0
+            for t, tid in enumerate(gen_ids):
+                if t >= len(step_scores):
+                    break
+                if pad_id is not None and tid == pad_id and tid not in stop_ids:
+                    break
+                logits_row = step_scores[t][i].float()
+                finite_mask = torch.isfinite(logits_row)
+                if finite_mask.any():
+                    log_probs = torch.log_softmax(logits_row, dim=-1)
+                    val = log_probs[tid].item()
+                    if val == val and val != float("-inf"):
+                        total_lp += val
+                        n_tok += 1
+                if tid in stop_ids:
+                    break
+            results.append(total_lp / max(n_tok, 1))
+        return results
+
     def generate_single_line(
         self,
         topic: str,
@@ -791,13 +1126,16 @@ class DuongLuatGPTGenerator:
         line_idx: int,
         mask_level: int = 3,
         num_beams: int = 4,
-        num_candidates: int = 4,
-        do_sample: bool = False,
-        temperature: float = 0.75,
-        top_p: float = 0.9,
-        repetition_penalty: float = 1.1,
+        num_candidates: int = 8,
+        couplet_num_candidates: int = 12,
+        do_sample: bool = True,
+        temperature: float = 0.82,
+        top_p: float = 0.92,
+        repetition_penalty: float = 1.22,
         max_new_tokens: int = 64,
         use_constrained_decoding: bool = True,
+        enable_anti_repetition: bool = True,
+        enable_parallel_guidance: bool = True,
     ) -> dict[str, Any]:
         prompt = rule_engine.build_gpt_masked_prompt(
             topic=topic,
@@ -822,6 +1160,12 @@ class DuongLuatGPTGenerator:
             encoded = {k: v[:, -keep_len:] for k, v in encoded.items()}
         prompt_len = encoded["input_ids"].shape[1]
 
+        prev_lines_syllables = [
+            [s.tieng for s in rule_engine.lines[idx].syllables]
+            for idx in sorted(rule_engine.lines)
+            if idx < line_idx
+        ]
+
         processors = LogitsProcessorList()
         if use_constrained_decoding:
             processors.append(
@@ -830,10 +1174,20 @@ class DuongLuatGPTGenerator:
                     constraints=constraints,
                     trie_bank=self.trie_bank,
                     first_syllable_has_leading_space=leading_space_first,
+                    prev_lines_syllables=prev_lines_syllables,
+                    enable_anti_repetition=enable_anti_repetition,
+                    enable_parallel_guidance=enable_parallel_guidance,
                 )
             )
 
-        n_ret = min(num_candidates, num_beams) if not do_sample else num_candidates
+        # Ở Câu 4 (đối Câu 3) và Câu 6 (đối Câu 5), mở rộng tập ứng viên để chọn cặp Đối xuất sắc nhất
+        effective_candidates = (
+            max(num_candidates, couplet_num_candidates)
+            if line_idx in (4, 6)
+            else num_candidates
+        )
+        n_ret = min(effective_candidates, max(num_beams, effective_candidates)) if not do_sample else effective_candidates
+
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
             "logits_processor": processors,
@@ -849,18 +1203,13 @@ class DuongLuatGPTGenerator:
         else:
             gen_kwargs.update({"do_sample": False, "num_beams": max(num_beams, n_ret)})
 
-        # Fallback `use_cache=False` khi `MPTForCausalLM` gặp xung đột DynamicCache trên transformers==4.48.3
         with torch.no_grad():
             try:
                 outputs = self.model.generate(**encoded, **gen_kwargs, use_cache=True)
             except (AttributeError, TypeError, ValueError):
                 outputs = self.model.generate(**encoded, **gen_kwargs, use_cache=False)
 
-        seq_scores = (
-            outputs.sequences_scores.cpu().tolist()
-            if getattr(outputs, "sequences_scores", None) is not None
-            else [0.0] * outputs.sequences.shape[0]
-        )
+        seq_scores = self._compute_sequence_lm_scores(outputs, prompt_len)
 
         raw_candidates: list[tuple[str, float]] = []
         seen_texts: set[str] = set()
@@ -899,14 +1248,20 @@ class DuongLuatGPTGenerator:
         luat_ban_dau: str = "B",
         van_ban_dau: Optional[str] = None,
         nhap_van_cau_1: bool = True,
+        strict_couplet_tone_7slots: bool = False,
         seed_first_line: Optional[str] = None,
         mask_level: int = 3,
         num_beams: int = 4,
-        num_candidates: int = 4,
-        do_sample: bool = False,
-        temperature: float = 0.75,
+        num_candidates: int = 8,
+        couplet_num_candidates: int = 12,
+        do_sample: bool = True,
+        temperature: float = 0.82,
+        top_p: float = 0.92,
+        repetition_penalty: float = 1.22,
         max_new_tokens: int = 64,
         use_constrained_decoding: bool = True,
+        enable_anti_repetition: bool = True,
+        enable_parallel_guidance: bool = True,
         capitalize_display: bool = True,
     ) -> dict[str, Any]:
         engine = DuongLuatRuleEngine(
@@ -914,6 +1269,7 @@ class DuongLuatGPTGenerator:
             luat_ban_dau=luat_ban_dau,
             van_ban_dau=van_ban_dau,
             nhap_van_cau_1=nhap_van_cau_1,
+            strict_couplet_tone_7slots=strict_couplet_tone_7slots,
         )
 
         poem_lines: list[str] = []
@@ -943,10 +1299,15 @@ class DuongLuatGPTGenerator:
                 mask_level=mask_level,
                 num_beams=num_beams,
                 num_candidates=num_candidates,
+                couplet_num_candidates=couplet_num_candidates,
                 do_sample=do_sample,
                 temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
                 max_new_tokens=max_new_tokens,
                 use_constrained_decoding=use_constrained_decoding,
+                enable_anti_repetition=enable_anti_repetition,
+                enable_parallel_guidance=enable_parallel_guidance,
             )
             chosen_line = res["best_line"]
             analysis = engine.register_line(line_idx, chosen_line)
@@ -956,6 +1317,7 @@ class DuongLuatGPTGenerator:
             poem_lines.append(disp_line)
             step_logs.append(res)
 
+        poem_validation = engine.validate_full_poem()
         return {
             "topic": topic,
             "luat_chinh": "Luật Bằng" if engine.luat_chinh == "B" else "Luật Trắc",
@@ -963,5 +1325,6 @@ class DuongLuatGPTGenerator:
             "poem_text": "\n".join(poem_lines),
             "lines": poem_lines,
             "step_logs": step_logs,
+            "validation": poem_validation,
             "rule_engine": engine,
         }

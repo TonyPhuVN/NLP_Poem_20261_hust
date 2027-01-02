@@ -1,23 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-Module 1 & 2: Trích xuất đặc trưng (Âm vị, Vần, Bằng/Trắc, POS Tagging, Cấu tạo từ Đơn/Ghép/Láy
-& Nguồn gốc từ Hán-Việt/Thuần Việt từ trọng số `phobert-final`) và Xác định Luật + Khung Mặt Nạ Sẵn
-(Pre-Masking) cho thể thơ Thất Ngôn Bát Cú Đường Luật — tối ưu hóa cho `vinai/PhoGPT-4B-Chat`.
+Module 1 & 2: Trích xuất đặc trưng Đa nhiệm (Âm vị, Vần, Bằng/Trắc, Multi-Task PhoBERT
+dự đoán đồng thời Từ loại `N / V / A / O` + 9/12 nhãn Cấu tạo/Nguồn gốc từ `BIO` + Vector ngữ nghĩa 768 chiều)
+và Bộ Luật + Khung Mặt Nạ Sẵn (Pre-Masking) chuẩn thể thơ Thất Ngôn Bát Cú Đường Luật.
 
-Kết hợp trực tiếp:
-1. Code phân tích vần & bằng/trắc từ `NLP_vần_BT.ipynb` (đã nâng cấp xử lý thủ cú nhập vận /
-   bất nhập vận, khóa chữ thứ 5 chống Hạ tam bình, chống trùng chữ vần và chuẩn hóa vần `uy/quy`).
-2. Trọng số & quy trình Fine-tuning `vinai/phobert-base` (`RobertaForTokenClassification`,
-   `PhobertTokenizer` với `use_fast=False`) trên 79.439 bài thơ (`poems_40pct_word_bio_labeled.jsonl`)
-   với 12 nhãn BIO thực tế:
-   `B-DON_HV, B-DON_TV, B-GHEP_HV, I-GHEP_HV, B-GHEP_TV, I-GHEP_TV, B-LAY_HV, I-LAY_HV, B-LAY_TV, I-LAY_TV, B-KHAC, O`
-   (Test F1 = 99.966%, Accuracy = 99.983%).
-3. VnCoreNLP POS Tagging (`wseg`, `pos`) kèm bộ nhận diện Từ láy âm vị học và sinh Prompt chuẩn
-   template `### Câu hỏi: ... ### Trả lời:` cho `vinai/PhoGPT-4B-Chat`.
+Tích hợp đầy đủ:
+1. Trọng số `phobert-multitask-final` (`MultiTaskPhoBERTForTokenClassification` trên `vinai/phobert-base`)
+   từ `phobert_tho` trên Google Drive:
+   - Nhánh 1 (`bio_classifier`): `B-DON_HV, B-DON_TV, B-GHEP_HV, B-GHEP_TV, B-LAY_TV, I-GHEP_HV, I-GHEP_TV, I-LAY_TV, O`
+     (Test BIO F1 = 99.96%).
+   - Nhánh 2 (`pos_classifier`): `N` (Danh từ), `V` (Động từ), `A` (Tính từ), `O` (Từ loại khác / Hư từ)
+     (Test POS Macro-F1 = 95.24%, Accuracy = 95.50%).
+   - Trích xuất đồng thời vector ngữ cảnh 768 chiều của từng tiếng phục vụ chấm **Đối Ý nghĩa** ở Câu 3-4, 5-6.
+2. Từ điển xác suất Từ loại âm tiết thơ (`SyllablePOSLexicon`) học trực tiếp từ 79.407 bài thơ
+   trong `poems_clean_bio_pos_vncorenlp.jsonl` để dẫn hướng Danh/Động/Tính từ ngay trong lúc giải mã Prefix-Trie.
+3. Đầy đủ luật Thất Ngôn Bát Cú Đường Luật: Niêm (1-8, 2-3, 4-5, 6-7), Luật B/T, Chống Hạ tam bình / Hạ tam trắc /
+   Cô bình, Độc vận Bằng (chống trùng chữ vần & lạc vận), và Phép Đối 3 chiều ở Liên Thực (3-4) & Liên Luận (5-6):
+   **Đối Thanh (B-T tương ứng) + Đối Từ loại (N/V/A/O & Đơn/Ghép/Láy × HV/TV) + Đối Ý nghĩa (Semantic Parallelism & Cấm Đồng tự đối)**.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 import glob
 import inspect
 import json
@@ -35,9 +39,22 @@ from typing import Any, Optional
 
 
 # ==============================================================================
-# SỐ LIỆU KẾT QUẢ FINE-TUNING & ĐỊNH DANH TRỌNG SỐ `phobert_tho/phobert-final` TRÊN DRIVE
+# SỐ LIỆU KẾT QUẢ FINE-TUNING MULTI-TASK PHOBERT (`BIO` + `POS N/V/A/O`) TRÊN DRIVE
 # ==============================================================================
 
+MULTITASK_BIO_LABELS: tuple[str, ...] = (
+    "B-DON_HV",
+    "B-DON_TV",
+    "B-GHEP_HV",
+    "B-GHEP_TV",
+    "B-LAY_TV",
+    "I-GHEP_HV",
+    "I-GHEP_TV",
+    "I-LAY_TV",
+    "O",
+)
+
+# Tương thích ngược với bộ 12 nhãn của bản single-task `phobert-final`
 PHOBERT_BIO_LABELS: tuple[str, ...] = (
     "B-DON_HV",
     "B-DON_TV",
@@ -53,7 +70,21 @@ PHOBERT_BIO_LABELS: tuple[str, ...] = (
     "O",
 )
 
-PHOBERT_THO_DRIVE_FILES: dict[str, str] = {
+POS_NVA_LABELS: tuple[str, ...] = ("A", "N", "O", "V")
+POS_BIT_MAP: dict[str, int] = {"N": 1, "V": 2, "A": 4, "O": 8}
+
+PHOBERT_MULTITASK_DRIVE_FILES: dict[str, str] = {
+    "config.json": "1gkolrZ-SHo5Y4BZiUV07Bt8KrHd_Kww1",
+    "label_list.json": "1UpyWVwgIBiW0LN8Nito3Im8O4Ew8UfAJ",
+    "pos_label_list.json": "1VBqyop0p5_ZBvQ6vOSVOaLSbk4I0NI5J",
+    "tokenizer_config.json": "1GJF9F_IxR88DE4JMuwM72QXXLYUSpNZ2",
+    "added_tokens.json": "1mGIUQGIULmUvz5JUdwp1G4JTDBvQYvOZ",
+    "vocab.txt": "16BMyWqOX_iX0rxfCFm_oi-CH4EvY9C5u",
+    "bpe.codes": "1pmsdb-vXSXo5ie26jMepUhaBqYpQeMGb",
+    "model.safetensors": "1j5cNYImT5h0KUoEDPjaM_sSoo52vblG9",
+}
+
+PHOBERT_SINGLE_DRIVE_FILES: dict[str, str] = {
     "config.json": "1H0jcpRvt797kR0eCS4gOATrXqRrKf2CX",
     "label_list.json": "1HqSbzYP3Ls346ezekFUfIAwWMlX6n9fh",
     "tokenizer_config.json": "1jpDOPF7IViJiSvNdyXVsOL8vKk2qmyLx",
@@ -63,102 +94,118 @@ PHOBERT_THO_DRIVE_FILES: dict[str, str] = {
     "model.safetensors": "1rAkqc_nhiCPWT6SbDQw6poWAtHe--lEI",
 }
 
-PHOBERT_THO_TRAINING_SUMMARY: dict[str, Any] = {
+PHOBERT_MULTITASK_TRAINING_SUMMARY: dict[str, Any] = {
     "base_model": "vinai/phobert-base",
-    "total_poems": 79439,
-    "train_examples": 62130,
-    "val_examples": 6477,
-    "test_examples": 10832,
-    "epochs": 8,
-    "best_checkpoint": "checkpoint-62136",
-    "train_loss": 0.022627,
+    "architecture": "MultiTaskPhoBERTForTokenClassification",
+    "total_poems": 79407,
+    "train_examples": 53971,
+    "val_examples": 9520,
+    "test_examples": 15916,
+    "epochs": 6,
+    "train_loss": 0.265370,
     "val_metrics": {
-        "loss": 0.000564,
-        "precision": 0.999865,
-        "recall": 0.999368,
-        "f1": 0.999616,
-        "accuracy": 0.999818,
+        "loss": 0.126847,
+        "combined_f1": 0.975789,
+        "bio_f1": 0.999571,
+        "bio_precision": 0.999522,
+        "bio_recall": 0.999620,
+        "bio_accuracy": 0.999632,
+        "pos_macro_f1": 0.952007,
+        "pos_accuracy": 0.954712,
     },
     "test_metrics": {
-        "loss": 0.000718,
-        "precision": 0.999892,
-        "recall": 0.999421,
-        "f1": 0.999656,
-        "accuracy": 0.999830,
+        "loss": 0.126554,
+        "combined_f1": 0.975989,
+        "bio_f1": 0.999561,
+        "bio_precision": 0.999491,
+        "bio_recall": 0.999632,
+        "bio_accuracy": 0.999620,
+        "pos_macro_f1": 0.952417,
+        "pos_accuracy": 0.955044,
     },
-    "epoch_history": [
-        (1, 7767, 0.004992, 0.997197, 0.997124, 0.997161, 0.998806),
-        (2, 15534, 0.001405, 0.999402, 0.999008, 0.999205, 0.999651),
-        (3, 23301, 0.000964, 0.999667, 0.999211, 0.999439, 0.999733),
-        (4, 31068, 0.000641, 0.999791, 0.999312, 0.999552, 0.999791),
-        (5, 38835, 0.000653, 0.999791, 0.999323, 0.999557, 0.999788),
-        (6, 46602, 0.000645, 0.999814, 0.999301, 0.999557, 0.999804),
-        (7, 54369, 0.000575, 0.999848, 0.999368, 0.999608, 0.999817),
-        (8, 62136, 0.000564, 0.999865, 0.999368, 0.999616, 0.999818),
-    ],
 }
 
 
 def print_phobert_training_report() -> None:
-    """In bảng tổng hợp kết quả huấn luyện thực tế của `phobert_tho/phobert-final`."""
-    s = PHOBERT_THO_TRAINING_SUMMARY
-    print("=" * 78)
-    print(f"BÁO CÁO TRỌNG SỐ ĐÃ HUẤN LUYỆN: {s['base_model']} -> phobert-final")
+    """In bảng tổng hợp kết quả huấn luyện thực tế của `phobert-multitask-final` (BIO + POS N/V/A/O)."""
+    s = PHOBERT_MULTITASK_TRAINING_SUMMARY
+    vm = s["val_metrics"]
+    tm = s["test_metrics"]
+    print("=" * 84)
+    print(f"BÁO CÁO TRỌNG SỐ KHỐI 2: {s['base_model']} -> phobert-multitask-final ({s['architecture']})")
     print(
         f"Tập dữ liệu : {s['total_poems']:,} bài thơ | "
         f"Train: {s['train_examples']:,} | Val: {s['val_examples']:,} | Test: {s['test_examples']:,}"
     )
-    print(f"Nhãn BIO (12): {', '.join(PHOBERT_BIO_LABELS)}")
-    print("-" * 78)
-    print(f"{'Epoch':<6} | {'Step':<7} | {'Val Loss':<10} | {'Precision':<10} | {'Recall':<10} | {'F1-Score':<10} | {'Accuracy':<10}")
-    print("-" * 78)
-    for ep, st, ls, pr, rc, f1, acc in s["epoch_history"]:
-        print(f"{ep:<6} | {st:<7} | {ls:<10.6f} | {pr*100:<9.4f}% | {rc*100:<9.4f}% | {f1*100:<9.4f}% | {acc*100:<9.4f}%")
-    print("-" * 78)
-    tm = s["test_metrics"]
+    print(f"Nhãn BIO (9): {', '.join(MULTITASK_BIO_LABELS)}")
+    print("Nhãn POS (4): N (Danh từ), V (Động từ), A (Tính từ), O (Từ loại khác / Hư từ)")
+    print("-" * 84)
     print(
-        f"KẾT QUẢ TEST ({s['test_examples']:,} mẫu): "
-        f"Loss={tm['loss']:.6f} | P={tm['precision']*100:.4f}% | "
-        f"R={tm['recall']*100:.4f}% | F1={tm['f1']*100:.4f}% | Acc={tm['accuracy']*100:.4f}%"
+        f"{'Tập đánh giá':<14} | {'Loss':<9} | {'Combined F1':<11} | "
+        f"{'BIO F1':<10} | {'POS Macro-F1':<12} | {'POS Accuracy':<12}"
     )
-    print("=" * 78)
+    print("-" * 84)
+    print(
+        f"{'Validation':<14} | {vm['loss']:<9.6f} | {vm['combined_f1']*100:<10.4f}% | "
+        f"{vm['bio_f1']*100:<9.4f}% | {vm['pos_macro_f1']*100:<11.4f}% | {vm['pos_accuracy']*100:<11.4f}%"
+    )
+    print(
+        f"{'Final Test':<14} | {tm['loss']:<9.6f} | {tm['combined_f1']*100:<10.4f}% | "
+        f"{tm['bio_f1']*100:<9.4f}% | {tm['pos_macro_f1']*100:<11.4f}% | {tm['pos_accuracy']*100:<11.4f}%"
+    )
+    print("=" * 84)
 
 
 def ensure_phobert_bio_checkpoint(
-    preferred_dir: str = "/content/drive/MyDrive/phobert_tho/phobert-final",
-    download_dir: str = "/content/phobert-final",
+    preferred_dir: str = "/content/drive/MyDrive/phobert_tho/phobert-multitask-final",
+    download_dir: str = "/content/phobert-multitask-final",
     auto_download_from_drive: bool = True,
 ) -> Optional[str]:
     """
-    Kiểm tra thư mục trọng số `phobert-final` trên Google Drive đã mount;
-    nếu chạy trên tài khoản Colab chưa gắn shortcut `phobert_tho`, tự động tải bộ trọng số
-    `phobert-final` đã train từ Google Drive ID của nhóm về `download_dir` bằng `gdown`.
+    Ưu tiên tìm thư mục trọng số `phobert-multitask-final` (hoặc fallback `phobert-final`) trên Google Drive;
+    nếu tài khoản Colab chưa gắn shortcut `phobert_tho`, tự động tải bộ trọng số `phobert-multitask-final`
+    (có đầy đủ cả 2 đầu dự đoán BIO + POS N/V/A/O) từ Google Drive ID của nhóm qua `gdown`.
     """
-    required_files = ("config.json", "model.safetensors", "vocab.txt", "bpe.codes")
-    for cand_dir in (preferred_dir, download_dir):
-        if cand_dir and os.path.isdir(cand_dir):
-            if all(os.path.exists(os.path.join(cand_dir, fn)) for fn in required_files):
-                return cand_dir
+    multitask_req = ("config.json", "model.safetensors", "vocab.txt", "bpe.codes", "pos_label_list.json")
+    single_req = ("config.json", "model.safetensors", "vocab.txt", "bpe.codes")
 
-    if not auto_download_from_drive:
-        return None
+    candidate_dirs = [
+        preferred_dir,
+        "/content/drive/MyDrive/phobert_tho/phobert-multitask-final",
+        download_dir,
+        "/content/drive/MyDrive/phobert_tho/phobert-final",
+        "/content/phobert-final",
+    ]
+    # 1. Ưu tiên tuyệt đối checkpoint Multi-Task (có pos_label_list.json)
+    for cand in candidate_dirs:
+        if cand and os.path.isdir(cand) and all(os.path.exists(os.path.join(cand, fn)) for fn in multitask_req):
+            return cand
 
-    try:
-        import gdown
-    except ImportError:
-        print("[Lưu ý] Chưa cài `gdown` nên không tự tải phobert-final từ Drive ID.")
-        return None
+    # 2. Tự tải `phobert-multitask-final` từ Google Drive ID nếu được bật
+    if auto_download_from_drive:
+        try:
+            import gdown
 
-    os.makedirs(download_dir, exist_ok=True)
-    print(f">>> Đang tải bộ trọng số đã fine-tune `phobert-final` từ Google Drive về '{download_dir}'...")
-    for fname, file_id in PHOBERT_THO_DRIVE_FILES.items():
-        dst = os.path.join(download_dir, fname)
-        if not os.path.exists(dst):
-            url = f"https://drive.google.com/uc?id={file_id}"
-            gdown.download(url, dst, quiet=False)
+            os.makedirs(download_dir, exist_ok=True)
+            print(
+                f">>> Đang tải trọng số Multi-Task `phobert-multitask-final` (BIO + POS N/V/A/O) về '{download_dir}'..."
+            )
+            for fname, file_id in PHOBERT_MULTITASK_DRIVE_FILES.items():
+                dst = os.path.join(download_dir, fname)
+                if not os.path.exists(dst):
+                    gdown.download(f"https://drive.google.com/uc?id={file_id}", dst, quiet=False)
+            if all(os.path.exists(os.path.join(download_dir, fn)) for fn in multitask_req):
+                return download_dir
+        except ImportError:
+            print("[Lưu ý] Chưa cài `gdown` nên không tự tải phobert-multitask-final từ Drive ID.")
+        except Exception as exc:
+            print(f"[Lưu ý] Không tải được phobert-multitask-final qua gdown ({exc}); kiểm tra checkpoint cục bộ.")
 
-    if all(os.path.exists(os.path.join(download_dir, fn)) for fn in required_files):
-        return download_dir
+    # 3. Fallback về checkpoint single-task nếu có sẵn trên đĩa
+    for cand in candidate_dirs:
+        if cand and os.path.isdir(cand) and all(os.path.exists(os.path.join(cand, fn)) for fn in single_req):
+            return cand
+
     return None
 
 
@@ -212,8 +259,8 @@ def print_phogpt_m1_training_report() -> None:
     s = PHOGPT_M1_TRAINING_SUMMARY
     m0 = s["comparison"]["M0_baseline"]
     m1 = s["comparison"]["M1_qlora"]
-    print("=" * 78)
-    print(f"BÁO CÁO TRỌNG SỐ QLORA ĐÃ HUẤN LUYỆN: {s['base_model']} -> {s['run_name']}/final_adapter")
+    print("=" * 84)
+    print(f"BÁO CÁO TRỌNG SỐ KHỐI 1: {s['base_model']} -> {s['run_name']}/final_adapter")
     print(
         f"Dữ liệu SFT : Train={s['train_samples']:,} | Val={s['val_samples']:,} (30% A / 40% B / 30% C, 0% Data Leakage)"
     )
@@ -222,12 +269,12 @@ def print_phogpt_m1_training_report() -> None:
         f"r={s['lora_r']}, alpha={s['lora_alpha']}, lr={s['learning_rate']}, epochs={s['epochs']}"
     )
     print(f"Final Val Loss: {s['final_val_loss']:.4f}")
-    print("-" * 78)
+    print("-" * 84)
     print(f"{'Phiên bản':<15} | {'Test Loss ↓':<12} | {'Perplexity ↓':<13} | {'Distinct-1 ↑':<13} | {'Distinct-2 ↑':<13} | {'Lặp 3-gram ↓':<12}")
-    print("-" * 78)
+    print("-" * 84)
     print(f"{'M0_baseline':<15} | {m0['test_loss']:<12.4f} | {m0['perplexity']:<13.2f} | {m0['distinct_1']:<13.4f} | {m0['distinct_2']:<13.4f} | {m0['rep_3gram']:<12.4f}")
     print(f"{'M1_qlora':<15} | {m1['test_loss']:<12.4f} | {m1['perplexity']:<13.2f} | {m1['distinct_1']:<13.4f} | {m1['distinct_2']:<13.4f} | {m1['rep_3gram']:<12.4f}")
-    print("=" * 78)
+    print("=" * 84)
 
 
 def ensure_phogpt_lora_adapter(
@@ -238,10 +285,6 @@ def ensure_phogpt_lora_adapter(
     download_dir: str = "/content/phogpt-m1-qlora-adapter",
     auto_download_from_drive: bool = True,
 ) -> Optional[str]:
-    """
-    Tìm thư mục LoRA adapter `M1_qlora/final_adapter` đã fine-tune của nhóm trên Google Drive;
-    nếu tài khoản Colab chưa gắn shortcut `PhoGPT-Poetry`, tự động tải adapter (~100MB) qua `gdown`.
-    """
     req = ("adapter_config.json", "adapter_model.safetensors")
     for cand in list(preferred_dirs) + [download_dir]:
         if cand and os.path.isdir(cand) and all(os.path.exists(os.path.join(cand, fn)) for fn in req):
@@ -270,10 +313,10 @@ def ensure_phogpt_lora_adapter(
 
 def parse_bio_lexical_tag(bio_tag: str) -> tuple[str, str, str]:
     """
-    Phân rã nhãn trong tập 12 nhãn của `phobert-final` thành `(bio_prefix, morph_type, origin_type)`:
-    - `B-LAY_TV`  -> `('B', 'LAY', 'TV')`  (Từ láy Thuần Việt)
-    - `I-GHEP_HV` -> `('I', 'GHEP', 'HV')` (Từ ghép Hán-Việt)
-    - `B-DON_HV`  -> `('B', 'DON', 'HV')`  (Từ đơn Hán-Việt)
+    Phân rã nhãn BIO của `phobert-multitask-final` thành `(bio_prefix, morph_type, origin_type)`:
+    - `B-LAY_TV`  -> `('B', 'LAY', 'TV')`
+    - `I-GHEP_HV` -> `('I', 'GHEP', 'HV')`
+    - `B-DON_HV`  -> `('B', 'DON', 'HV')`
     - `O`         -> `('O', 'ANY', 'ANY')`
     """
     if not bio_tag or bio_tag == "O":
@@ -324,16 +367,22 @@ ONSET_RE = re.compile(
     r"^(ngh|ng|nh|ch|gh|gi|kh|ph|th|tr|qu|[bcdđghklmnpqrstvx])?(.*)$"
 )
 
-COARSE_POS_MAP: dict[str, str] = {
-    "N": "N", "Np": "N", "Nc": "N", "Nu": "N", "Ny": "N", "Nb": "N",
-    "V": "V", "Vb": "V", "Vy": "V",
-    "A": "A",
-    "M": "NUM", "L": "NUM",
-    "E": "E",
-    "P": "P",
-    "R": "R",
-    "C": "C", "Cc": "C",
-}
+# Quy chuẩn từ loại về đúng 4 nhóm `N` (Danh từ), `V` (Động từ), `A` (Tính từ), `O` (Khác / Hư từ)
+# đồng bộ 100% với `map_vncorenlp_pos` trong notebook `phobert-multitask-final`
+NOUN_TAGS: frozenset[str] = frozenset({"N", "Np", "Nc", "Nu", "Ny", "Nb"})
+VERB_TAGS: frozenset[str] = frozenset({"V", "Vb", "Vy"})
+ADJ_TAGS: frozenset[str] = frozenset({"A", "Ab"})
+
+
+def map_vncorenlp_pos_to_nvao(tag: str) -> str:
+    """Ánh xạ nhãn từ loại VLSP2013 sang `N` (Danh), `V` (Động), `A` (Tính), `O` (Khác)."""
+    if tag in NOUN_TAGS:
+        return "N"
+    if tag in VERB_TAGS:
+        return "V"
+    if tag in ADJ_TAGS:
+        return "A"
+    return "O"
 
 
 def tach_tieng(cau: str) -> list[str]:
@@ -558,222 +607,238 @@ def build_standard_vietnamese_syllables(
 
 
 # ==============================================================================
-# PHẦN 1B: FINE-TUNING & SUY LUẬN MÔ HÌNH PHOBERT BIO (`vinai/phobert-base`)
-#          KHỚP 100% VỚI NOTEBOOK `phobert_tho` TRÊN GOOGLE DRIVE
+# TỪ ĐIỂN XÁC SUẤT TỪ LOẠI THƠ (`SyllablePOSLexicon`: DANH `N` / ĐỘNG `V` / TÍNH `A` / KHÁC `O`)
+# Học trực tiếp từ `poems_clean_bio_pos_vncorenlp.jsonl` + kho từ vựng thơ Đường luật nền tảng
 # ==============================================================================
 
-def train_bio_token_classifier(
-    project_dir: str = "/content/drive/MyDrive/phobert_tho",
-    data_path: Optional[str] = None,
-    base_model_name: str = "vinai/phobert-base",
-    num_train_epochs: int = 8,
-    batch_size: int = 8,
-    learning_rate: float = 2e-5,
-    seed: int = 42,
-) -> dict[str, Any]:
+FALLBACK_LEXICON_POS_NVAO: dict[str, str] = {
+    # Danh từ thơ Đường luật phổ biến (N)
+    "ao": "N", "thu": "N", "xuân": "N", "hạ": "N", "đông": "N", "nước": "N", "lửa": "N",
+    "chiếc": "N", "thuyền": "N", "đò": "N", "bến": "N", "sông": "N", "suối": "N", "biển": "N",
+    "hồ": "N", "sóng": "N", "làn": "N", "khói": "N", "sương": "N", "mây": "N", "gió": "N",
+    "mưa": "N", "nắng": "N", "trăng": "N", "nguyệt": "N", "nhật": "N", "sao": "N", "trời": "N",
+    "đất": "N", "núi": "N", "non": "N", "sơn": "N", "hà": "N", "giang": "N", "đèo": "N",
+    "rừng": "N", "cây": "N", "cỏ": "N", "lá": "N", "hoa": "N", "cành": "N", "gốc": "N",
+    "trúc": "N", "mai": "N", "đào": "N", "liễu": "N", "sen": "N", "cúc": "N", "bèo": "N",
+    "đá": "N", "cát": "N", "bờ": "N", "ngõ": "N", "đường": "N", "lối": "N", "dặm": "N",
+    "nhà": "N", "cửa": "N", "hiên": "N", "thềm": "N", "sân": "N", "vườn": "N", "chợ": "N",
+    "làng": "N", "quê": "N", "hương": "N", "quốc": "N", "gia": "N", "thành": "N", "lầu": "N",
+    "gác": "N", "trướng": "N", "tường": "N", "màn": "N", "đèn": "N", "lò": "N", "gối": "N",
+    "cần": "N", "câu": "N", "cá": "N", "chim": "N", "nhạn": "N", "én": "N", "cò": "N",
+    "cuốc": "N", "gà": "N", "ngựa": "N", "người": "N", "khách": "N", "tiều": "N", "chú": "N",
+    "kẻ": "N", "con": "N", "cái": "N", "cha": "N", "mẹ": "N", "chồng": "N", "vợ": "N",
+    "thân": "N", "mình": "N", "lòng": "N", "tim": "N", "hồn": "N", "tâm": "N", "tình": "N",
+    "duyên": "N", "nợ": "N", "phận": "N", "đời": "N", "kiếp": "N", "tuổi": "N", "năm": "N",
+    "tháng": "N", "ngày": "N", "đêm": "N", "chiều": "N", "sớm": "N", "khuya": "N", "canh": "N",
+    "buổi": "N", "mùa": "N", "bóng": "N", "hình": "N", "sắc": "N", "tiếng": "N", "lời": "N",
+    "ý": "N", "thơ": "N", "rượu": "N", "chén": "N", "bầu": "N", "túi": "N", "áo": "N",
+    "tóc": "N", "mắt": "N", "miệng": "N", "tay": "N", "chân": "N", "vai": "N", "mặt": "N",
+    "nỗi": "N", "niềm": "N", "cõi": "N", "chốn": "N", "phương": "N", "miền": "N", "mảnh": "N",
+    # Động từ thơ Đường luật phổ biến (V)
+    "bước": "V", "đi": "V", "về": "V", "lại": "V", "qua": "V", "sang": "V", "tới": "V",
+    "đến": "V", "dừng": "V", "đứng": "V", "ngồi": "V", "nằm": "V", "tựa": "V", "nghiêng": "V",
+    "nhìn": "V", "ngắm": "V", "trông": "V", "ngóng": "V", "chờ": "V", "đợi": "V", "mong": "V",
+    "nhớ": "V", "thương": "V", "yêu": "V", "ghét": "V", "giận": "V", "hờn": "V", "sầu": "V",
+    "khóc": "V", "cười": "V", "than": "V", "hỏi": "V", "gọi": "V", "kêu": "V", "nghe": "V",
+    "nói": "V", "kể": "V", "viết": "V", "ngâm": "V", "hát": "V", "ca": "V", "reo": "V",
+    "bay": "V", "rơi": "V", "rụng": "V", "nở": "V", "tàn": "V", "phai": "V", "chảy": "V",
+    "trôi": "V", "lướt": "V", "gợn": "V", "lay": "V", "đưa": "V", "thổi": "V", "chiếu": "V",
+    "soi": "V", "tỏa": "V", "vương": "V", "quyện": "V", "chen": "V", "phủ": "V", "che": "V",
+    "giăng": "V", "buông": "V", "thả": "V", "ôm": "V", "mang": "V", "gửi": "V", "trao": "V",
+    "giữ": "V", "tìm": "V", "gặp": "V", "chia": "V", "xa": "V", "cách": "V", "hợp": "V",
+    "tan": "V", "đốt": "V", "khua": "V", "giục": "V", "nhấp": "V", "uống": "V", "say": "V",
+    "buôn": "V", "bán": "V", "nuôi": "V", "ăn": "V", "ở": "V", "lặn": "V", "lội": "V",
+    "phá": "V", "dựng": "V", "xây": "V", "mở": "V", "khép": "V", "đóng": "V", "treo": "V",
+    # Tính từ thơ Đường luật phổ biến (A)
+    "lạnh": "A", "lẽo": "A", "ấm": "A", "nóng": "A", "mát": "A", "xanh": "A", "biếc": "A",
+    "vàng": "A", "đỏ": "A", "hồng": "A", "trắng": "A", "đen": "A", "tím": "A", "bạc": "A",
+    "trong": "A", "veo": "A", "đục": "A", "mờ": "A", "sáng": "A", "tối": "A", "tỏ": "A",
+    "cao": "A", "thấp": "A", "sâu": "A", "cạn": "A", "rộng": "A", "dài": "A", "ngắn": "A",
+    "nhỏ": "A", "bé": "A", "tẻo": "A", "teo": "A", "to": "A", "lớn": "A", "đầy": "A",
+    "vơi": "A", "vắng": "A", "đông": "A", "thưa": "A", "ưa": "A", "buồn": "A", "vui": "A",
+    "đau": "A", "mỏi": "A", "mệt": "A", "nhàn": "A", "khổ": "A", "nghèo": "A", "giàu": "A",
+    "xưa": "A", "cũ": "A", "mới": "A", "trẻ": "A", "già": "A", "xế": "A", "tà": "A",
+    "riêng": "A", "chung": "A", "thật": "A", "giả": "A", "thanh": "A", "tĩnh": "A", "lặng": "A",
+    "êm": "A", "nhẹ": "A", "nặng": "A", "nhanh": "A", "chậm": "A", "khéo": "A", "hay": "A",
+    "đẹp": "A", "xinh": "A", "thơm": "A", "ngọt": "A", "đắng": "A", "cay": "A", "mặn": "A",
+    "lom": "A", "khom": "A", "lác": "A", "đác": "A", "bâng": "A", "khuâng": "A", "chập": "A", "chờn": "A",
+    # Từ loại khác / Hư từ: số từ, giới từ, phó từ, đại từ, liên từ (O)
+    "dưới": "O", "trên": "O", "bên": "O", "ngoài": "O", "giữa": "O", "trước": "O", "sau": "O",
+    "theo": "O", "với": "O", "tại": "O", "từ": "O", "của": "O", "cho": "O",
+    "một": "O", "hai": "O", "ba": "O", "bốn": "O", "năm": "O", "sáu": "O", "bảy": "O",
+    "tám": "O", "chín": "O", "mười": "O", "trăm": "O", "nghìn": "O", "ngàn": "O", "vạn": "O",
+    "vài": "O", "mấy": "O", "mỗi": "O", "mọi": "O", "những": "O", "các": "O",
+    "ta": "O", "tôi": "O", "ai": "O", "đâu": "O", "nào": "O", "ấy": "O", "đây": "O",
+    "đã": "O", "đang": "O", "sẽ": "O", "vẫn": "O", "còn": "O", "cũng": "O", "chẳng": "O",
+    "không": "O", "chưa": "O", "hơi": "O", "rất": "O", "lắm": "O", "như": "O", "mà": "O",
+}
+
+
+class SyllablePOSLexicon:
     """
-    Quy trình Fine-tuning PhoBERT (`RobertaForTokenClassification`) trên tập 79.439 bài thơ
-    `poems_40pct_word_bio_labeled.jsonl` (tích hợp từ notebook huấn luyện trên Drive của nhóm):
-    - Chia Train / Val / Test bằng `GroupShuffleSplit` theo `title` để chống rò rỉ dữ liệu.
-    - Dùng `use_fast=False` cho `PhobertTokenizer` và tự căn chỉnh subtoken (không dùng `word_ids()`).
+    Thống kê phân phối Từ loại (`N`, `V`, `A`, `O`) và Nguồn gốc từ (`HV`, `TV`) cho từng âm tiết
+    từ tập dữ liệu `poems_clean_bio_pos_vncorenlp.jsonl` (79.407 bài thơ trong `phobert_tho`),
+    giúp dẫn hướng Danh từ / Động từ / Tính từ theo thời gian thực ngay trong Prefix-Trie!
     """
-    import evaluate
-    import numpy as np
-    import torch
-    from datasets import Dataset
-    from sklearn.model_selection import GroupShuffleSplit
-    from transformers import (
-        AutoModelForTokenClassification,
-        AutoTokenizer,
-        DataCollatorForTokenClassification,
-        EarlyStoppingCallback,
-        Trainer,
-        TrainingArguments,
-    )
 
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    def __init__(
+        self,
+        bio_pos_jsonl_path: Optional[str] = None,
+        max_rows: int = 25000,
+        min_secondary_prob: float = 0.18,
+    ):
+        self.pos_counts: dict[str, Counter[str]] = {}
+        self.origin_counts: dict[str, Counter[str]] = {}
+        self.min_secondary_prob = min_secondary_prob
 
-    data_path = data_path or f"{project_dir}/poems_40pct_word_bio_labeled.jsonl"
-    if not os.path.exists(data_path):
-        raise FileNotFoundError(f"Không tìm thấy dữ liệu huấn luyện tại: {data_path}")
+        # 1. Khởi tạo hạt giống từ từ điển thơ Đường luật cơ sở
+        for word, p_tag in FALLBACK_LEXICON_POS_NVAO.items():
+            self.pos_counts[word] = Counter({p_tag: 3})
 
-    with open(data_path, encoding="utf-8") as f:
-        examples = [json.loads(line) for line in f if line.strip()]
+        # 2. Học phân phối thực nghiệm từ `poems_clean_bio_pos_vncorenlp.jsonl` (nếu có)
+        if bio_pos_jsonl_path and os.path.exists(bio_pos_jsonl_path):
+            with open(bio_pos_jsonl_path, encoding="utf-8") as f:
+                for idx, raw_line in enumerate(f):
+                    if max_rows and idx >= max_rows:
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    words = row.get("words") or []
+                    pos_labels = row.get("pos_labels") or []
+                    bio_labels = row.get("bio_labels") or []
 
-    splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed)
-    train_idx, test_idx = next(splitter.split(examples, groups=[row["title"] for row in examples]))
-    train_rows = [examples[i] for i in train_idx]
-    test_rows = [examples[i] for i in test_idx]
+                    for w, p_lbl in zip(words, pos_labels):
+                        wl = w.strip().lower()
+                        if wl and p_lbl in POS_BIT_MAP:
+                            if wl not in self.pos_counts:
+                                self.pos_counts[wl] = Counter()
+                            self.pos_counts[wl][p_lbl] += 1
 
-    val_splitter = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=seed)
-    fit_idx, val_idx = next(val_splitter.split(train_rows, groups=[row["title"] for row in train_rows]))
-    fit_rows = [train_rows[i] for i in fit_idx]
-    val_rows = [train_rows[i] for i in val_idx]
+                    for w, b_lbl in zip(words, bio_labels):
+                        wl = w.strip().lower()
+                        if not wl or b_lbl == "O":
+                            continue
+                        _, _, orig = parse_bio_lexical_tag(b_lbl)
+                        if orig in ("HV", "TV"):
+                            if wl not in self.origin_counts:
+                                self.origin_counts[wl] = Counter()
+                            self.origin_counts[wl][orig] += 1
 
-    unique_labels: set[str] = set()
-    for row in train_rows + test_rows:
-        unique_labels.update(row["bio_labels"])
-    label_list = sorted(unique_labels)
-    label2id = {label: i for i, label in enumerate(label_list)}
-    id2label = {i: label for label, i in label2id.items()}
+    def get_pos_distribution(self, word: str) -> dict[str, float]:
+        cnt = self.pos_counts.get(word.lower())
+        if not cnt:
+            return {}
+        total = sum(cnt.values())
+        if total <= 0:
+            return {}
+        return {k: v / total for k, v in cnt.items()}
 
-    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
-    use_fast_tok = "phobert" not in base_model_name.lower()
-    tokenizer = AutoTokenizer.from_pretrained(base_model_name, use_fast=use_fast_tok, token=hf_token)
+    def get_dominant_pos(self, word: str) -> str:
+        cnt = self.pos_counts.get(word.lower())
+        if not cnt:
+            return "ANY"
+        return cnt.most_common(1)[0][0]
 
-    bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else tokenizer.cls_token_id
-    eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else tokenizer.sep_token_id
+    def get_pos_bits(self, word: str) -> tuple[int, int]:
+        """Trả về `(valid_pos_bitmask, dominant_pos_bit)` cho phép toán bit O(1) trên cây Trie."""
+        dist = self.get_pos_distribution(word)
+        if not dist:
+            return 0, 0
+        dom_tag = max(dist.items(), key=lambda kv: kv[1])[0]
+        dom_bit = POS_BIT_MAP.get(dom_tag, 0)
+        valid_bits = dom_bit
+        for tag, prob in dist.items():
+            if prob >= self.min_secondary_prob:
+                valid_bits |= POS_BIT_MAP.get(tag, 0)
+        return valid_bits, dom_bit
 
-    def make_dataset(rows: list[dict[str, Any]]) -> Dataset:
-        return Dataset.from_list(
-            [{"words": r["words"], "ner_tags": [label2id[t] for t in r["bio_labels"]]} for r in rows]
-        )
+    def get_dominant_origin(self, word: str) -> str:
+        cnt = self.origin_counts.get(word.lower())
+        if not cnt:
+            return "ANY"
+        return cnt.most_common(1)[0][0]
 
-    def tokenize_and_align(example: dict[str, Any]) -> dict[str, Any]:
-        input_ids = [bos_id]
-        labels = [-100]
-        for word, tag in zip(example["words"], example["ner_tags"]):
-            subtoken_ids = tokenizer.encode(word, add_special_tokens=False)
-            if not subtoken_ids:
-                continue
-            input_ids.extend(subtoken_ids)
-            labels.append(tag)
-            labels.extend([-100] * (len(subtoken_ids) - 1))
-        input_ids.append(eos_id)
-        labels.append(-100)
 
-        max_length = 256
-        if len(input_ids) > max_length:
-            input_ids = input_ids[:max_length]
-            labels = labels[:max_length]
-        return {
-            "input_ids": input_ids,
-            "attention_mask": [1] * len(input_ids),
-            "labels": labels,
-        }
+# ==============================================================================
+# PHẦN 1B: KIẾN TRÚC MULTI-TASK PHOBERT (`BIO` + `POS N/V/A/O`) & BỘ SUY LUẬN
+#          ĐỒNG BỘ 100% VỚI NOTEBOOK `phobert-multitask-final` TRÊN GOOGLE DRIVE
+# ==============================================================================
 
-    train_ds = make_dataset(fit_rows).map(tokenize_and_align)
-    val_ds = make_dataset(val_rows).map(tokenize_and_align)
-    test_ds = make_dataset(test_rows).map(tokenize_and_align)
+def _build_multitask_phobert_class() -> Any:
+    """Khởi tạo lớp `MultiTaskPhoBERTForTokenClassification` kế thừa `RobertaPreTrainedModel`."""
+    import torch.nn as nn
+    from transformers import RobertaModel, RobertaPreTrainedModel
 
-    model = AutoModelForTokenClassification.from_pretrained(
-        base_model_name,
-        num_labels=len(label_list),
-        id2label=id2label,
-        label2id=label2id,
-        token=hf_token,
-    )
+    class MultiTaskPhoBERTForTokenClassification(RobertaPreTrainedModel):
+        def __init__(self, config: Any):
+            super().__init__(config)
+            self.num_bio_labels = getattr(config, "num_bio_labels", len( getattr(config, "id2label", MULTITASK_BIO_LABELS) ))
+            self.num_pos_labels = getattr(config, "num_pos_labels", 4)
+            self.pos_loss_weight = getattr(config, "pos_loss_weight", 1.0)
 
-    seqeval = evaluate.load("seqeval")
-    collator = DataCollatorForTokenClassification(tokenizer=tokenizer)
+            self.roberta = RobertaModel(config, add_pooling_layer=False)
+            dropout_prob = (
+                config.classifier_dropout
+                if getattr(config, "classifier_dropout", None) is not None
+                else config.hidden_dropout_prob
+            )
+            self.dropout = nn.Dropout(dropout_prob)
+            self.bio_classifier = nn.Linear(config.hidden_size, self.num_bio_labels)
+            self.pos_classifier = nn.Linear(config.hidden_size, self.num_pos_labels)
 
-    def compute_metrics(eval_pred: Any) -> dict[str, float]:
-        logits, labels = eval_pred
-        predictions = np.argmax(logits, axis=-1)
-        pred_tags, true_tags = [], []
-        for pred_row, label_row in zip(predictions, labels):
-            valid = label_row != -100
-            pred_tags.append([label_list[p] for p in pred_row[valid]])
-            true_tags.append([label_list[y] for y in label_row[valid]])
-        res = seqeval.compute(predictions=pred_tags, references=true_tags, zero_division=0)
-        return {
-            "precision": float(res["overall_precision"]),
-            "recall": float(res["overall_recall"]),
-            "f1": float(res["overall_f1"]),
-            "accuracy": float(res["overall_accuracy"]),
-        }
+            self.post_init()
 
-    ta_names = inspect.signature(TrainingArguments.__init__).parameters
-    ta_kwargs: dict[str, Any] = {
-        "output_dir": f"{project_dir}/checkpoints",
-        "learning_rate": learning_rate,
-        "per_device_train_batch_size": batch_size,
-        "per_device_eval_batch_size": batch_size,
-        "num_train_epochs": num_train_epochs,
-        "weight_decay": 0.01,
-        "logging_steps": 20,
-        "save_strategy": "epoch",
-        "save_total_limit": 2,
-        "load_best_model_at_end": True,
-        "metric_for_best_model": "f1",
-        "greater_is_better": True,
-        "report_to": "none",
-        "seed": seed,
-        "fp16": torch.cuda.is_available(),
-    }
-    if "eval_strategy" in ta_names:
-        ta_kwargs["eval_strategy"] = "epoch"
-    elif "evaluation_strategy" in ta_names:
-        ta_kwargs["evaluation_strategy"] = "epoch"
+        def forward(
+            self,
+            input_ids: Any = None,
+            attention_mask: Any = None,
+            labels: Any = None,
+            pos_labels: Any = None,
+            return_hidden_states: bool = False,
+        ) -> dict[str, Any]:
+            outputs = self.roberta(input_ids=input_ids, attention_mask=attention_mask)
+            last_hidden = outputs.last_hidden_state
+            seq_out = self.dropout(last_hidden)
 
-    if "warmup_ratio" in ta_names:
-        ta_kwargs["warmup_ratio"] = 0.1
-    elif "warmup_steps" in ta_names:
-        updates_per_epoch = math.ceil(len(train_ds) / batch_size)
-        ta_kwargs["warmup_steps"] = math.ceil(updates_per_epoch * num_train_epochs * 0.1)
+            bio_logits = self.bio_classifier(seq_out)
+            pos_logits = self.pos_classifier(seq_out)
 
-    ta_kwargs = {k: v for k, v in ta_kwargs.items() if k in ta_names}
-    args = TrainingArguments(**ta_kwargs)
+            loss = None
+            if labels is not None and pos_labels is not None:
+                loss_fn = nn.CrossEntropyLoss(ignore_index=-100)
+                loss_bio = loss_fn(bio_logits.view(-1, self.num_bio_labels), labels.view(-1))
+                loss_pos = loss_fn(pos_logits.view(-1, self.num_pos_labels), pos_labels.view(-1))
+                loss = loss_bio + self.pos_loss_weight * loss_pos
 
-    tr_sig = inspect.signature(Trainer.__init__).parameters
-    tr_kwargs: dict[str, Any] = {
-        "model": model,
-        "args": args,
-        "train_dataset": train_ds,
-        "eval_dataset": val_ds,
-        "data_collator": collator,
-        "compute_metrics": compute_metrics,
-        "callbacks": [EarlyStoppingCallback(early_stopping_patience=2)],
-    }
-    if "processing_class" in tr_sig:
-        tr_kwargs["processing_class"] = tokenizer
-    elif "tokenizer" in tr_sig:
-        tr_kwargs["tokenizer"] = tokenizer
+            result: dict[str, Any] = {
+                "loss": loss,
+                "bio_logits": bio_logits,
+                "pos_logits": pos_logits,
+            }
+            if return_hidden_states:
+                result["hidden_states"] = last_hidden
+            return result
 
-    trainer = Trainer(**tr_kwargs)
-    train_res = trainer.train()
-    val_res = trainer.evaluate(eval_dataset=val_ds)
-    test_res = trainer.evaluate(eval_dataset=test_ds)
-
-    final_dir = f"{project_dir}/phobert-final"
-    os.makedirs(final_dir, exist_ok=True)
-    # Xóa file tokenizer.json cũ (nếu có từ lần chạy mBERT trước) để không xung đột với PhobertTokenizer
-    stale_fast_tok = os.path.join(final_dir, "tokenizer.json")
-    if not use_fast_tok and os.path.exists(stale_fast_tok):
-        try:
-            os.remove(stale_fast_tok)
-        except OSError:
-            warnings.warn(f"Không xóa được file cũ: {stale_fast_tok}")
-
-    trainer.save_model(final_dir)
-    tokenizer.save_pretrained(final_dir)
-    with open(f"{final_dir}/label_list.json", "w", encoding="utf-8") as f:
-        json.dump(label_list, f, ensure_ascii=False, indent=2)
-
-    return {
-        "final_dir": final_dir,
-        "label_list": label_list,
-        "train_metrics": train_res.metrics,
-        "val_metrics": val_res,
-        "test_metrics": test_res,
-    }
+    return MultiTaskPhoBERTForTokenClassification
 
 
 class BIOTokenClassifier:
     """
-    Wrapper suy luận (Inference) cho trọng số `phobert-final` (`RobertaForTokenClassification` + `PhobertTokenizer`).
-    - Tự động nhận diện `PhobertTokenizer` / `bpe.codes` để đặt `use_fast=False` (tránh crash `word_ids()`
-      và tránh đọc nhầm `tokenizer.json` cũ).
-    - Căn chỉnh chính xác subtoken đầu tiên của từng tiếng theo đúng hàm `tokenize_and_align` lúc huấn luyện.
+    Wrapper suy luận đa năng cho Khối 2:
+    - Tự động nhận diện `MultiTaskPhoBERTForTokenClassification` (`phobert-multitask-final`) để dự đoán
+      ĐỒNG THỜI trong 1 lần chạy:
+      1. Nhãn cấu tạo & nguồn gốc từ `BIO` (`DON_HV`, `GHEP_HV`, `LAY_TV`...)
+      2. Nhãn từ loại `POS` (`N`: Danh từ, `V`: Động từ, `A`: Tính từ, `O`: Khác)
+      3. Vector biểu diễn ngữ cảnh 768 chiều (`syllable_embeddings` [7, 768] & `line_embedding` [768])
+         để tính **Độ tương đồng Đối Ý nghĩa (Semantic Parallelism)** giữa Câu 3-4 và Câu 5-6!
+    - Vẫn tương thích ngược hoàn toàn với checkpoint đơn nhiệm `phobert-final`.
     """
 
     def __init__(self, model_dir: str, device: Optional[str] = None):
         import torch
-        from transformers import AutoModelForTokenClassification, AutoTokenizer
+        from transformers import AutoConfig, AutoModelForTokenClassification, AutoTokenizer, RobertaConfig
 
         self.model_dir = model_dir
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -789,16 +854,50 @@ class BIOTokenClassifier:
                 use_fast = False
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir, use_fast=use_fast)
-        self.model = AutoModelForTokenClassification.from_pretrained(model_dir).to(self.device)
-        self.model.eval()
+
+        cfg_dict: dict[str, Any] = {}
+        cfg_json_path = os.path.join(model_dir, "config.json")
+        if os.path.exists(cfg_json_path):
+            with open(cfg_json_path, encoding="utf-8") as f:
+                cfg_dict = json.load(f)
+
+        archs = cfg_dict.get("architectures") or []
+        pos_json_path = os.path.join(model_dir, "pos_label_list.json")
+        self.is_multitask: bool = (
+            "MultiTaskPhoBERTForTokenClassification" in archs
+            or "num_pos_labels" in cfg_dict
+            or os.path.exists(pos_json_path)
+        )
 
         label_json = os.path.join(model_dir, "label_list.json")
         if os.path.exists(label_json):
             with open(label_json, encoding="utf-8") as f:
                 self.label_list: list[str] = json.load(f)
         else:
-            id2label = self.model.config.id2label
-            self.label_list = [id2label[i] if i in id2label else id2label[str(i)] for i in range(len(id2label))]
+            id2label = cfg_dict.get("id2label") or {}
+            self.label_list = [id2label[str(i)] if str(i) in id2label else id2label[i] for i in range(len(id2label))]
+
+        if self.is_multitask:
+            if os.path.exists(pos_json_path):
+                with open(pos_json_path, encoding="utf-8") as f:
+                    self.pos_label_list: list[str] = json.load(f)
+            elif "pos_id2label" in cfg_dict:
+                pid2l = cfg_dict["pos_id2label"]
+                self.pos_label_list = [pid2l[str(i)] if str(i) in pid2l else pid2l[i] for i in range(len(pid2l))]
+            else:
+                self.pos_label_list = list(POS_NVA_LABELS)
+
+            MultiTaskCls = _build_multitask_phobert_class()
+            r_cfg = RobertaConfig.from_pretrained(model_dir)
+            r_cfg.num_bio_labels = getattr(r_cfg, "num_bio_labels", len(self.label_list))
+            r_cfg.num_pos_labels = getattr(r_cfg, "num_pos_labels", len(self.pos_label_list))
+            self.model = MultiTaskCls.from_pretrained(model_dir, config=r_cfg).to(self.device)
+        else:
+            self.pos_label_list = []
+            cfg = AutoConfig.from_pretrained(model_dir)
+            self.model = AutoModelForTokenClassification.from_pretrained(model_dir, config=cfg).to(self.device)
+
+        self.model.eval()
 
         self.bos_id: int = (
             self.tokenizer.bos_token_id
@@ -810,24 +909,35 @@ class BIOTokenClassifier:
             if self.tokenizer.eos_token_id is not None
             else self.tokenizer.sep_token_id
         )
-        self.unk_id: int = self.tokenizer.unk_token_id or 0
+        self.unk_id: int = self.tokenizer.unk_token_id if self.tokenizer.unk_token_id is not None else 0
 
-    def predict_syllable_tags(self, syllables: list[str]) -> list[str]:
-        """Dự đoán chính xác `len(syllables)` nhãn BIO cho danh sách tiếng đầu vào."""
+    def predict_rich(
+        self,
+        syllables: list[str],
+        return_embeddings: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Dự đoán đồng thời cho danh sách tiếng `syllables`:
+        - `bio_tags`: list[str]
+        - `pos_tags`: Optional[list[str]] (`N`, `V`, `A`, `O` nếu là `phobert-multitask-final`)
+        - `syllable_embeddings`: Optional[list[list[float]]] (vector đơn vị L2 kích thước 768 cho từng tiếng)
+        - `line_embedding`: Optional[list[float]] (vector đơn vị L2 kích thước 768 đại diện ngữ nghĩa toàn câu)
+        """
         import torch
+        import torch.nn.functional as F
 
         if not syllables:
-            return []
+            return {"bio_tags": [], "pos_tags": None, "syllable_embeddings": None, "line_embedding": None}
 
         input_ids: list[int] = [self.bos_id]
         word_first_pos: list[Optional[int]] = []
         max_len = 256
 
         for syl in syllables:
-            sub_ids = self.tokenizer.encode(syl.lower(), add_special_tokens=False)
+            sub_ids = self.tokenizer.encode(syl.strip().lower(), add_special_tokens=False)
             if not sub_ids:
                 sub_ids = [self.unk_id]
-            if len(input_ids) + len(sub_ids) + 1 > max_len:
+            if len(input_ids) + len(sub_ids) > max_len - 1:
                 word_first_pos.append(None)
                 continue
             word_first_pos.append(len(input_ids))
@@ -838,20 +948,66 @@ class BIOTokenClassifier:
         attn_mask = torch.ones_like(input_tensor, device=self.device)
 
         with torch.no_grad():
-            logits = self.model(input_ids=input_tensor, attention_mask=attn_mask).logits[0]
-            pred_ids = torch.argmax(logits, dim=-1).cpu().tolist()
-
-        tags: list[str] = []
-        for pos in word_first_pos:
-            if pos is None or pos >= len(pred_ids):
-                tags.append("O")
+            if self.is_multitask:
+                out = self.model(
+                    input_ids=input_tensor,
+                    attention_mask=attn_mask,
+                    return_hidden_states=return_embeddings,
+                )
+                bio_pred_ids = torch.argmax(out["bio_logits"][0], dim=-1).cpu().tolist()
+                pos_pred_ids = torch.argmax(out["pos_logits"][0], dim=-1).cpu().tolist()
+                hidden = out.get("hidden_states")[0] if return_embeddings else None
             else:
-                tags.append(self.label_list[pred_ids[pos]])
-        return tags
+                out = self.model(
+                    input_ids=input_tensor,
+                    attention_mask=attn_mask,
+                    output_hidden_states=return_embeddings,
+                )
+                bio_pred_ids = torch.argmax(out.logits[0], dim=-1).cpu().tolist()
+                pos_pred_ids = None
+                hidden = out.hidden_states[-1][0] if (return_embeddings and out.hidden_states) else None
+
+        bio_tags: list[str] = []
+        pos_tags: Optional[list[str]] = [] if self.is_multitask else None
+        syl_vecs = []
+
+        for pos in word_first_pos:
+            if pos is None or pos >= len(bio_pred_ids):
+                bio_tags.append("O")
+                if pos_tags is not None:
+                    pos_tags.append("O")
+                if hidden is not None:
+                    syl_vecs.append(torch.zeros(hidden.shape[-1], device=hidden.device))
+            else:
+                bio_tags.append(self.label_list[bio_pred_ids[pos]])
+                if pos_tags is not None and pos_pred_ids is not None:
+                    pos_tags.append(self.pos_label_list[pos_pred_ids[pos]])
+                if hidden is not None:
+                    syl_vecs.append(hidden[pos])
+
+        syl_emb_list: Optional[list[list[float]]] = None
+        line_emb_list: Optional[list[float]] = None
+        if hidden is not None and syl_vecs:
+            stacked = torch.stack(syl_vecs, dim=0).float()  # [n_syl, 768]
+            norm_syl = F.normalize(stacked, p=2, dim=-1)
+            mean_line = F.normalize(stacked.mean(dim=0, keepdim=True), p=2, dim=-1)[0]
+            syl_emb_list = norm_syl.cpu().tolist()
+            line_emb_list = mean_line.cpu().tolist()
+
+        return {
+            "bio_tags": bio_tags,
+            "pos_tags": pos_tags,
+            "syllable_embeddings": syl_emb_list,
+            "line_embedding": line_emb_list,
+        }
+
+    def predict_syllable_tags(self, syllables: list[str]) -> list[str]:
+        """API tương thích ngược: chỉ trả về danh sách nhãn BIO."""
+        return self.predict_rich(syllables, return_embeddings=False)["bio_tags"]
 
 
 class VnCoreNLPWrapper:
-    """Tích hợp VnCoreNLP (`wseg`, `pos`) từ `VNCOREALLUSER.py` để tách từ và gán nhãn POS."""
+    """Tích hợp VnCoreNLP (`wseg`, `pos`) bổ trợ tách từ & gán nhãn POS khi chạy độc lập."""
 
     def __init__(self, save_dir: Optional[str] = None, auto_download: bool = False):
         self._setup_java()
@@ -915,7 +1071,7 @@ class VnCoreNLPWrapper:
             drive = os.path.splitdrive(os.getcwd())[0] or "D:"
             candidates.extend([os.path.join(drive + os.sep, "vncorenlp_model"), r"D:\vncorenlp_model", r"C:\vncorenlp_model"])
         else:
-            candidates.extend(["/content/vncorenlp_model", "/tmp/vncorenlp_model"])
+            candidates.extend(["/content/vncorenlp", "/content/vncorenlp_model", "/tmp/vncorenlp_model"])
         home_cand = str(Path.home() / "vncorenlp_model")
         if " " not in home_cand:
             candidates.append(home_cand)
@@ -945,35 +1101,6 @@ NON_REDUP_COMPOUNDS: frozenset[str] = frozenset(
     }
 )
 
-FALLBACK_LEXICON_POS: dict[str, str] = {
-    "dưới": "E", "trên": "E", "bên": "E", "trong": "E", "ngoài": "E", "giữa": "E",
-    "trước": "E", "sau": "E", "tới": "E", "đến": "E", "về": "E", "qua": "E",
-    "theo": "E", "với": "E", "ở": "E", "tại": "E", "từ": "E",
-    "một": "NUM", "hai": "NUM", "ba": "NUM", "bốn": "NUM", "năm": "NUM",
-    "sáu": "NUM", "bảy": "NUM", "tám": "NUM", "chín": "NUM", "mười": "NUM",
-    "trăm": "NUM", "nghìn": "NUM", "ngàn": "NUM", "vạn": "NUM",
-    "vài": "NUM", "mấy": "NUM", "mỗi": "NUM", "mọi": "NUM", "những": "NUM", "các": "NUM",
-    "ta": "P", "tôi": "P", "mình": "P", "ai": "P", "đâu": "P", "nào": "P", "ấy": "P",
-    "đã": "R", "đang": "R", "sẽ": "R", "vẫn": "R", "còn": "R", "cũng": "R",
-    "chẳng": "R", "không": "R", "chưa": "R", "hơi": "R", "rất": "R", "lắm": "R",
-    "bước": "V", "chen": "V", "nhớ": "V", "thương": "V", "đau": "V", "mỏi": "V",
-    "dừng": "V", "đứng": "V", "nhìn": "V", "ngắm": "V", "trông": "V", "nghe": "V",
-    "bay": "V", "rơi": "V", "chảy": "V", "trôi": "V", "buôn": "V", "bán": "V",
-    "nuôi": "V", "ăn": "V", "gợn": "V", "tựa": "V", "buông": "V", "reo": "V",
-    "lạnh": "A", "lẽo": "A", "xanh": "A", "biếc": "A", "vàng": "A", "đỏ": "A",
-    "trắng": "A", "đen": "A", "bé": "A", "nhỏ": "A", "to": "A", "lớn": "A",
-    "cao": "A", "sâu": "A", "xa": "A", "gần": "A", "vắng": "A", "đông": "A",
-    "buồn": "A", "vui": "A", "riêng": "A", "chung": "A", "xế": "A", "tà": "A",
-    "ao": "N", "thu": "N", "nước": "N", "chiếc": "N", "thuyền": "N", "câu": "N",
-    "sóng": "N", "làn": "N", "lá": "N", "gió": "N", "tầng": "N", "mây": "N",
-    "trời": "N", "ngõ": "N", "trúc": "N", "khách": "N", "gối": "N", "cần": "N",
-    "cá": "N", "bèo": "N", "đèo": "N", "ngang": "N", "bóng": "N", "cỏ": "N",
-    "cây": "N", "đá": "N", "hoa": "N", "núi": "N", "tiều": "N", "chú": "N",
-    "sông": "N", "chợ": "N", "nhà": "N", "lòng": "N", "con": "N", "quốc": "N",
-    "miệng": "N", "cái": "N", "gia": "N", "chân": "N", "non": "N", "mảnh": "N",
-    "tình": "N", "trăng": "N", "sơn": "N", "hà": "N", "đêm": "N", "chiều": "N",
-}
-
 
 def detect_tu_lay_pair(tieng_1: str, tieng_2: str, is_segmented_word: bool = True) -> Optional[str]:
     """Nhận diện cặp Từ láy âm vị học (láy toàn bộ, láy vần, láy âm đầu)."""
@@ -1002,10 +1129,10 @@ class SyllableFeature:
     van: str                       # Vần thơ đã chuẩn hóa
     thanh: str                     # Tên thanh: ngang, huyền, sắc, hỏi, ngã, nặng
     bang_trac: str                 # 'B' hoặc 'T'
-    pos: str = "ANY"               # Nhãn POS nhóm thô: N, V, A, E, NUM, P, R, C, ANY
-    pos_raw: str = "ANY"           # Nhãn POS chi tiết gốc từ VnCoreNLP
+    pos: str = "O"                 # Nhãn POS chuẩn 4 lớp: 'N' (Danh), 'V' (Động), 'A' (Tính), 'O' (Khác)
+    pos_raw: str = "O"             # Nhãn POS chi tiết gốc từ VnCoreNLP (nếu có)
     word_bio: str = "B"            # Biên từ: 'B' | 'I'
-    special_bio: str = "O"         # Nhãn từ phobert-final: B-DON_HV, B-GHEP_HV, B-LAY_TV, ...
+    special_bio: str = "O"         # Nhãn từ phobert-multitask-final: B-DON_HV, B-GHEP_HV, B-LAY_TV, ...
     morph_type: str = "ANY"        # Cấu tạo từ: DON | GHEP | LAY | ANY
     origin_type: str = "ANY"       # Nguồn gốc từ: HV (Hán-Việt) | TV (Thuần Việt) | ANY
     is_tu_lay: bool = False        # Thuộc từ láy hay không
@@ -1018,39 +1145,108 @@ class LineAnalysis:
     syllables: list[SyllableFeature]
     mau_bt: str
     van_cuoi: str
+    syllable_embeddings: Optional[list[list[float]]] = field(default=None, repr=False)
+    line_embedding: Optional[list[float]] = field(default=None, repr=False)
 
     def format_table(self) -> str:
-        """In bảng đặc trưng 7 chữ tích hợp Vần, POS, Nhãn PhoBERT BIO (Đơn/Ghép/Láy × HV/TV) và B/T."""
+        """In bảng đặc trưng 7 chữ tích hợp Vần, POS (N/V/A/O), PhoBERT BIO và B/T."""
         header = (
-            f"{'VT':<3} | {'Tiếng':<9} | {'Vần':<6} | {'POS':<5} | "
+            f"{'VT':<3} | {'Tiếng':<9} | {'Vần':<6} | {'POS(N/V/A)':<10} | "
             f"{'Biên':<4} | {'PhoBERT BIO':<11} | {'Cấu tạo':<7} | {'Gốc':<4} | {'B/T':<3}"
         )
         sep = "-" * len(header)
+        pos_names = {"N": "N(Danh)", "V": "V(Động)", "A": "A(Tính)", "O": "O(Khác)"}
         rows = [header, sep]
         for s in self.syllables:
             morph = s.morph_type if s.morph_type != "ANY" else ("LAY" if s.is_tu_lay else "-")
             orig = s.origin_type if s.origin_type != "ANY" else "-"
+            p_disp = pos_names.get(s.pos, s.pos)
             rows.append(
-                f"{s.index:<3} | {s.tieng:<9} | {s.van:<6} | {s.pos:<5} | "
+                f"{s.index:<3} | {s.tieng:<9} | {s.van:<6} | {p_disp:<10} | "
                 f"{s.word_bio:<4} | {s.special_bio:<11} | {morph:<7} | {orig:<4} | {s.bang_trac:<3}"
             )
         return "\n".join(rows)
 
 
+def compute_couplet_semantic_similarity(
+    prev_analysis: LineAnalysis,
+    cand_analysis: LineAnalysis,
+) -> dict[str, float]:
+    """
+    Chấm điểm **Đối Ý nghĩa (Semantic Parallelism)** giữa câu trên (Câu 3 / Câu 5) và câu dưới (Câu 4 / Câu 6):
+    1. `slot_cosine`: Trung bình độ tương đồng cosine giữa các cặp vector ngữ cảnh 768 chiều của PhoBERT
+       tại cùng vị trí `i = 1..7` (trong không gian nhúng PhoBERT, các cặp từ cùng trường nghĩa hoặc phản nghĩa
+       đối xứng như `núi <-> sông`, `nhớ <-> thương`, `trăng <-> gió`, `buồn <-> vui` có cosine cao 0.55–0.88).
+    2. `line_cosine`: Độ gắn kết chủ đề toàn câu giữa hai vế đối.
+    3. `same_slot_repeats`: Số vị trí bị phạm lỗi **Đồng tự đối** (lặp lại y hệt chữ của câu trên tại cùng cột `i`).
+    """
+    prev_words = [s.tieng for s in prev_analysis.syllables]
+    cand_words = [s.tieng for s in cand_analysis.syllables]
+    same_slot_repeats = sum(1 for a, b in zip(prev_words, cand_words) if a == b)
+
+    slot_cos = 0.0
+    line_cos = 0.0
+    has_emb = (
+        prev_analysis.syllable_embeddings is not None
+        and cand_analysis.syllable_embeddings is not None
+        and len(prev_analysis.syllable_embeddings) == 7
+        and len(cand_analysis.syllable_embeddings) == 7
+    )
+
+    if has_emb:
+        slot_sims: list[float] = []
+        for idx in range(7):
+            if prev_words[idx] == cand_words[idx]:
+                # Phạm Đồng tự đối -> không thưởng điểm tương đồng ngữ nghĩa tại vị trí lặp chữ
+                slot_sims.append(0.0)
+            else:
+                v1 = prev_analysis.syllable_embeddings[idx]
+                v2 = cand_analysis.syllable_embeddings[idx]
+                dot = sum(x * y for x, y in zip(v1, v2))
+                slot_sims.append(max(0.0, min(1.0, dot)))
+        slot_cos = sum(slot_sims) / 7.0
+
+        if prev_analysis.line_embedding and cand_analysis.line_embedding:
+            raw_lcos = sum(x * y for x, y in zip(prev_analysis.line_embedding, cand_analysis.line_embedding))
+            # Điểm ngọt (sweet-spot) cho vế đối: liên kết chặt chủ đề (0.55-0.90) nhưng không sao chép y nguyên (>0.96)
+            if raw_lcos > 0.96:
+                line_cos = max(0.0, 1.0 - (raw_lcos - 0.96) * 10.0) * 0.5
+            else:
+                line_cos = max(0.0, min(1.0, raw_lcos))
+    else:
+        # Fallback khi không chạy neural backbone: chấm đối xứng cấu trúc thực từ (N/V/A) khác mặt chữ
+        content_matches = sum(
+            1
+            for s1, s2 in zip(prev_analysis.syllables, cand_analysis.syllables)
+            if s1.tieng != s2.tieng and s1.pos == s2.pos and s1.pos in ("N", "V", "A")
+        )
+        slot_cos = content_matches / 7.0
+        line_cos = slot_cos
+
+    combined = 0.65 * slot_cos + 0.35 * line_cos - 0.35 * same_slot_repeats
+    return {
+        "semantic_score": round(max(0.0, combined), 4),
+        "slot_cosine": round(slot_cos, 4),
+        "line_cosine": round(line_cos, 4),
+        "same_slot_repeats": float(same_slot_repeats),
+    }
+
+
 class PoetryFeatureExtractor:
     """
-    Bộ trích xuất đặc trưng hợp nhất cho câu thơ 7 chữ:
-    1. Phân tích Âm vị, Vần & Bằng/Trắc (Code 1).
-    2. Chạy trọng số `phobert-final` (`vinai/phobert-base` fine-tuned) để gán 12 nhãn BIO
-       (`DON_HV`, `DON_TV`, `GHEP_HV`, `GHEP_TV`, `LAY_HV`, `LAY_TV`, ...).
-    3. Chạy `VnCoreNLP` (`wseg`, `pos`) để lấy từ loại (POS) và ranh giới từ.
-    4. Bổ sung nhận diện Từ láy âm vị học cho các vị trí có nhãn `O`.
+    Bộ trích xuất đặc trưng hợp nhất cho Khối 2:
+    - Ưu tiên dùng trực tiếp `MultiTaskPhoBERTForTokenClassification` (`phobert-multitask-final`) để lấy
+      đồng thời **POS (`N` / `V` / `A` / `O`)**, **BIO (`DON`/`GHEP`/`LAY` × `HV`/`TV`)** và **Vector ngữ nghĩa 768d**.
+    - Kết hợp thêm `VnCoreNLP` (nếu bật) hoặc `SyllablePOSLexicon` (từ `poems_clean_bio_pos_vncorenlp.jsonl`)
+      làm nguồn bổ trợ/fallback tin cậy.
     """
 
     def __init__(
         self,
         bio_model_dir: Optional[str] = None,
-        use_vncorenlp: bool = True,
+        pos_lexicon: Optional[SyllablePOSLexicon] = None,
+        bio_pos_jsonl_path: Optional[str] = None,
+        use_vncorenlp: bool = False,
         vncorenlp_dir: Optional[str] = None,
         auto_download_vncorenlp: bool = False,
         device: Optional[str] = None,
@@ -1059,26 +1255,30 @@ class PoetryFeatureExtractor:
         if bio_model_dir and os.path.exists(bio_model_dir):
             self.bio_classifier = BIOTokenClassifier(bio_model_dir, device=device)
 
+        self.pos_lexicon = pos_lexicon or SyllablePOSLexicon(bio_pos_jsonl_path=bio_pos_jsonl_path)
+
+        # Nếu đã có Multi-Task PhoBERT dự đoán trực tiếp POS (Macro-F1 = 95.24%), không bắt buộc tốn RAM chạy JVM VnCoreNLP
         self.vncorenlp: Optional[VnCoreNLPWrapper] = None
-        if use_vncorenlp:
+        should_load_vncore = use_vncorenlp and (
+            self.bio_classifier is None or not self.bio_classifier.is_multitask
+        )
+        if should_load_vncore:
             try:
                 self.vncorenlp = VnCoreNLPWrapper(
                     save_dir=vncorenlp_dir,
                     auto_download=auto_download_vncorenlp,
                 )
             except Exception as exc:
-                print(f"[Lưu ý] Chưa nạp VnCoreNLP ({exc}); chuyển sang chế độ POS từ điển & PhoBERT BIO.")
+                print(f"[Lưu ý] Chưa nạp VnCoreNLP ({exc}); sử dụng POS từ Multi-Task PhoBERT / Lexicon.")
 
     def extract(
         self,
         cau: str,
         require_7_syllables: bool = True,
         precomputed_bio_tags: Optional[list[str]] = None,
+        precomputed_pos_tags: Optional[list[str]] = None,
+        return_embeddings: bool = True,
     ) -> LineAnalysis:
-        """
-        Trích xuất đặc trưng câu thơ. Cho phép truyền `precomputed_bio_tags` (khi đọc trực tiếp từ
-        `poems_40pct_word_bio_labeled.jsonl` để tạo dữ liệu SFT cho PhoGPT-Chat cực nhanh).
-        """
         tieng_list = tach_tieng(cau)
         if require_7_syllables and len(tieng_list) != 7:
             raise ValueError(f"Câu thơ cần đúng 7 chữ, hiện có {len(tieng_list)} chữ: {cau!r}")
@@ -1086,31 +1286,50 @@ class PoetryFeatureExtractor:
         phon_list = [phan_tich_tieng(t) for t in tieng_list]
         n = len(phon_list)
 
-        raw_pos_list = ["ANY"] * n
-        coarse_pos_list = ["ANY"] * n
+        raw_pos_list = ["O"] * n
+        nvao_pos_list: list[Optional[str]] = [None] * n
         word_bio_list = ["B"] * n
 
+        # 1. Nguồn chính: Multi-Task PhoBERT (`phobert-multitask-final`: BIO + POS N/V/A/O + Embeddings 768d)
+        special_bio_list = ["O"] * n
+        syl_embeddings: Optional[list[list[float]]] = None
+        line_embedding: Optional[list[float]] = None
+
+        if precomputed_bio_tags is not None and len(precomputed_bio_tags) == n:
+            special_bio_list = list(precomputed_bio_tags)
+            if precomputed_pos_tags is not None and len(precomputed_pos_tags) == n:
+                nvao_pos_list = [map_vncorenlp_pos_to_nvao(p) if p not in POS_BIT_MAP else p for p in precomputed_pos_tags]
+        elif self.bio_classifier is not None and n > 0:
+            rich = self.bio_classifier.predict_rich(tieng_list, return_embeddings=return_embeddings)
+            special_bio_list = rich["bio_tags"]
+            syl_embeddings = rich["syllable_embeddings"]
+            line_embedding = rich["line_embedding"]
+            if rich["pos_tags"] is not None and len(rich["pos_tags"]) == n:
+                for i, p_tag in enumerate(rich["pos_tags"]):
+                    nvao_pos_list[i] = p_tag if p_tag in POS_BIT_MAP else "O"
+                    raw_pos_list[i] = nvao_pos_list[i]
+
+        # 2. Nguồn bổ trợ: VnCoreNLP (khi chạy offline hoặc dùng checkpoint đơn nhiệm cũ)
         if self.vncorenlp is not None and n > 0:
             clean_text = " ".join(tach_tieng_giu_hoa(cau))
             annotated = self.vncorenlp.annotate_7_syllables(clean_text)
             if len(annotated) == n:
                 for i, (_, r_pos, w_bio) in enumerate(annotated):
                     raw_pos_list[i] = r_pos
-                    coarse_pos_list[i] = COARSE_POS_MAP.get(r_pos, "ANY")
+                    if nvao_pos_list[i] is None:
+                        nvao_pos_list[i] = map_vncorenlp_pos_to_nvao(r_pos)
                     word_bio_list[i] = w_bio
 
-        if all(p == "ANY" for p in coarse_pos_list):
-            for i, p in enumerate(phon_list):
-                coarse_pos_list[i] = FALLBACK_LEXICON_POS.get(p["tieng"], "ANY")
-                raw_pos_list[i] = coarse_pos_list[i]
-
-        # Nhãn BIO từ trọng số `phobert-final` (hoặc từ JSONL có sẵn)
-        if precomputed_bio_tags is not None and len(precomputed_bio_tags) == n:
-            special_bio_list = list(precomputed_bio_tags)
-        elif self.bio_classifier is not None and n > 0:
-            special_bio_list = self.bio_classifier.predict_syllable_tags(tieng_list)
-        else:
-            special_bio_list = ["O"] * n
+        # 3. Fallback từ SyllablePOSLexicon cho bất kỳ vị trí nào chưa có nhãn POS
+        final_pos_list: list[str] = []
+        for i, p in enumerate(phon_list):
+            if nvao_pos_list[i] is not None:
+                final_pos_list.append(nvao_pos_list[i] or "O")
+            else:
+                dom = self.pos_lexicon.get_dominant_pos(p["tieng"])
+                resolved = dom if dom in POS_BIT_MAP else "O"
+                final_pos_list.append(resolved)
+                raw_pos_list[i] = resolved
 
         morph_list = ["ANY"] * n
         origin_list = ["ANY"] * n
@@ -1124,20 +1343,20 @@ class PoetryFeatureExtractor:
             elif prefix == "B":
                 word_bio_list[i] = "B"
             morph_list[i] = morph
-            origin_list[i] = origin
+            origin_list[i] = origin if origin != "ANY" else self.pos_lexicon.get_dominant_origin(phon_list[i]["tieng"])
             if morph == "LAY":
                 is_tu_lay_list[i] = True
                 tu_lay_type_list[i] = tag
 
-        # Kết hợp nhận diện từ láy âm vị học cho các cặp từ chưa được đánh dấu
+        # 4. Bổ sung nhận diện Từ láy âm vị học cho các cặp tiếng liền kề
         i = 0
         while i < n - 1:
             is_seg_pair = (word_bio_list[i] == "B" and word_bio_list[i + 1] == "I")
-            has_vncore = self.vncorenlp is not None
+            has_seg = (self.vncorenlp is not None) or (self.bio_classifier is not None)
             tl_type = detect_tu_lay_pair(
                 tieng_list[i],
                 tieng_list[i + 1],
-                is_segmented_word=(is_seg_pair if has_vncore else False),
+                is_segmented_word=(is_seg_pair if has_seg else False),
             )
             if tl_type is not None:
                 is_tu_lay_list[i] = True
@@ -1147,15 +1366,14 @@ class PoetryFeatureExtractor:
                 if morph_list[i] == "ANY" and morph_list[i + 1] == "ANY":
                     morph_list[i] = "LAY"
                     morph_list[i + 1] = "LAY"
-                if not has_vncore and special_bio_list[i] == "O" and special_bio_list[i + 1] == "O":
+                if special_bio_list[i] == "O" and special_bio_list[i + 1] == "O":
                     word_bio_list[i] = "B"
                     word_bio_list[i + 1] = "I"
-                if special_bio_list[i] == "O" and special_bio_list[i + 1] == "O":
                     special_bio_list[i] = "B-LAY_TV"
                     special_bio_list[i + 1] = "I-LAY_TV"
-                if coarse_pos_list[i] == "ANY" and coarse_pos_list[i + 1] == "ANY":
-                    coarse_pos_list[i] = "A"
-                    coarse_pos_list[i + 1] = "A"
+                if final_pos_list[i] == "O" and final_pos_list[i + 1] == "O":
+                    final_pos_list[i] = "A"
+                    final_pos_list[i + 1] = "A"
                 i += 2
                 continue
             i += 1
@@ -1168,7 +1386,7 @@ class PoetryFeatureExtractor:
                 van=phon_list[idx]["van"],
                 thanh=phon_list[idx]["thanh"],
                 bang_trac=phon_list[idx]["bang_trac"],
-                pos=coarse_pos_list[idx],
+                pos=final_pos_list[idx],
                 pos_raw=raw_pos_list[idx],
                 word_bio=word_bio_list[idx],
                 special_bio=special_bio_list[idx],
@@ -1185,14 +1403,19 @@ class PoetryFeatureExtractor:
             syllables=syllables,
             mau_bt="".join(s.bang_trac for s in syllables),
             van_cuoi=syllables[-1].van if syllables else "",
+            syllable_embeddings=syl_embeddings,
+            line_embedding=line_embedding,
         )
 
 
 # ==============================================================================
-# PHẦN 2: LUẬT THẤT NGÔN BÁT CÚ ĐƯỜNG LUẬT & BỘ TẠO PRE-MASK CHO PHOGPT-CHAT
+# PHẦN 2: LUẬT THẤT NGÔN BÁT CÚ ĐƯỜNG LUẬT CHUẨN & PHÉP ĐỐI 3 CHIỀU (CÂU 3-4, 5-6)
 # ==============================================================================
 
+# Quy tắc Niêm chuẩn: Câu 1-8, 2-3, 4-5, 6-7 cùng nhóm thanh (1,4,5,8 giống Câu 1; 2,3,6,7 ngược Câu 1)
 GIONG_CAU_1: tuple[bool, ...] = (True, False, False, True, True, False, False, True)
+NIEM_PAIRS: tuple[tuple[int, int], ...] = ((1, 8), (2, 3), (4, 5), (6, 7))
+DOI_COUPLETS: tuple[tuple[int, int], ...] = ((3, 4), (5, 6))
 
 
 def dao_thanh(bt: str) -> str:
@@ -1203,16 +1426,18 @@ def dao_thanh(bt: str) -> str:
 class SlotConstraint:
     """Ràng buộc đầy đủ cho 1 vị trí tiếng (1..7) trong câu thơ Thất ngôn bát cú Đường luật."""
     index: int
-    bang_trac: str = "ANY"               # 'B', 'T', hoặc 'ANY'
-    van: Optional[str] = None            # Hiệp vần ở vị trí 7 các câu gieo vần
-    forbid_van: Optional[str] = None     # Cấm lạc vận ở vị trí 7 các câu không gieo vần (3, 5, 7)
-    forbidden_words: set[str] = field(default_factory=set)  # Cấm trùng chữ vần đã dùng
-    pos: str = "ANY"                     # Đối từ loại (Câu 4 đối 3; Câu 6 đối 5)
-    word_bio: str = "ANY"                # Đối biên từ 'B' / 'I'
-    special_bio: str = "ANY"             # Nhãn PhoBERT BIO chi tiết (vd: B-GHEP_HV, B-LAY_TV)
-    morph_type: str = "ANY"              # Đối cấu tạo từ: DON | GHEP | LAY | ANY
-    origin_type: str = "ANY"             # Đối nguồn gốc từ: HV | TV | ANY
-    require_tu_lay: bool = False         # Bắt buộc/ưu tiên đối Từ láy
+    bang_trac: str = "ANY"                    # Ràng buộc thanh cứng: 'B', 'T', hoặc 'ANY'
+    preferred_bang_trac: Optional[str] = None # Thanh ưu tiên đối xứng (B <-> T ở vị trí 1, 3 của Câu 4 & 6)
+    van: Optional[str] = None                 # Hiệp vần Bằng ở vị trí 7 các câu gieo vần
+    forbid_van: Optional[str] = None          # Cấm lạc vận ở vị trí 7 các câu không gieo vần (3, 5, 7)
+    forbidden_words: set[str] = field(default_factory=set)  # Cấm trùng chữ vần hoặc cấm Đồng tự đối!
+    counterpart_word: Optional[str] = None    # Chữ tương ứng ở câu trên (Câu 3/5) để kiểm tra đối nghĩa & cấm lặp
+    pos: str = "ANY"                          # Đối từ loại chuẩn 4 lớp: 'N' (Danh), 'V' (Động), 'A' (Tính), 'O' (Khác)
+    word_bio: str = "ANY"                     # Đối biên từ 'B' / 'I'
+    special_bio: str = "ANY"                  # Nhãn PhoBERT BIO chi tiết
+    morph_type: str = "ANY"                   # Đối cấu tạo từ: DON | GHEP | LAY | ANY
+    origin_type: str = "ANY"                  # Đối nguồn gốc từ: HV | TV | ANY
+    require_tu_lay: bool = False              # Thuộc vị trí từ láy cần đối xứng
 
     def check_syllable(self, syl: str) -> list[str]:
         errs: list[str] = []
@@ -1224,12 +1449,20 @@ class SlotConstraint:
         if self.forbid_van and p["van"] == self.forbid_van:
             errs.append(f"lạc vận (trùng vần '{self.forbid_van}' ở câu không gieo vần)")
         if p["tieng"] in self.forbidden_words:
-            errs.append(f"trùng chữ vần đã dùng ('{p['tieng']}')")
+            if self.counterpart_word and p["tieng"] == self.counterpart_word:
+                errs.append(f"phạm Đồng tự đối (lặp nguyên chữ '{p['tieng']}' ở cùng vị trí câu trên)")
+            else:
+                errs.append(f"trùng chữ vần đã dùng ('{p['tieng']}')")
         return errs
 
 
-def luat_cau(cau_1: str, i: int, tranh_tam_binh: bool = True) -> dict[str, Any]:
-    """Hàm tương thích ngược với `NLP_vần_BT.ipynb`."""
+def luat_cau(
+    cau_1: str,
+    i: int,
+    tranh_tam_binh: bool = True,
+    tranh_tam_trac: bool = True,
+) -> dict[str, Any]:
+    """Hàm tương thích ngược với `NLP_vần_BT.ipynb` (bổ sung chống Hạ tam bình & Hạ tam trắc)."""
     if not (1 <= i <= 8):
         raise ValueError(f"Số thứ tự câu i phải từ 1..8, nhận được: {i}")
     c1 = phan_tich_cau(cau_1)
@@ -1240,6 +1473,8 @@ def luat_cau(cau_1: str, i: int, tranh_tam_binh: bool = True) -> dict[str, Any]:
     bt_rule: dict[int, str] = {2: x, 4: dao_thanh(x), 6: x, 7: "B" if co_van else "T"}
     if tranh_tam_binh and bt_rule[6] == "B" and bt_rule[7] == "B":
         bt_rule[5] = "T"
+    elif tranh_tam_trac and bt_rule[6] == "T" and bt_rule[7] == "T":
+        bt_rule[5] = "B"
     return {
         "bang_trac": bt_rule,
         "van": (c1["van"] if nhap_van else None) if co_van else None,
@@ -1247,10 +1482,16 @@ def luat_cau(cau_1: str, i: int, tranh_tam_binh: bool = True) -> dict[str, Any]:
     }
 
 
-def kiem_tra(cau_1: str, cau: str, i: int, tranh_tam_binh: bool = True) -> list[str]:
+def kiem_tra(
+    cau_1: str,
+    cau: str,
+    i: int,
+    tranh_tam_binh: bool = True,
+    tranh_tam_trac: bool = False,
+) -> list[str]:
     """Kiểm tra câu thứ `i` so với luật suy từ `cau_1` (danh sách rỗng = hợp lệ)."""
     p = phan_tich_cau(cau)
-    l = luat_cau(cau_1, i, tranh_tam_binh=tranh_tam_binh)
+    l = luat_cau(cau_1, i, tranh_tam_binh=tranh_tam_binh, tranh_tam_trac=tranh_tam_trac)
     loi = [
         f"chữ {k} phải {v} (hiện là {p['mau_bt'][k - 1]})"
         for k, v in sorted(l["bang_trac"].items())
@@ -1265,13 +1506,14 @@ def kiem_tra(cau_1: str, cau: str, i: int, tranh_tam_binh: bool = True) -> list[
 
 class DuongLuatRuleEngine:
     """
-    Quản lý trạng thái Luật & Sinh Khung Mặt Nạ Sẵn (Pre-Masking) cho 8 câu Thất ngôn bát cú Đường luật.
-    Hỗ trợ xuất Prompt theo đúng chuẩn Instruction Template `### Câu hỏi: ... ### Trả lời:` của `vinai/PhoGPT-4B-Chat`.
+    Quản lý toàn diện Luật Thất Ngôn Bát Cú Đường Luật (Đề - Thực - Luận - Kết):
+    - Đảm bảo đúng Luật Bằng/Trắc, Niêm (1-8, 2-3, 4-5, 6-7), Độc vận Bằng (cấm trùng vần & lạc vận),
+      chống Hạ tam bình (`B-B-B`), chống Hạ tam trắc (`T-T-T`) và cứu Cô bình.
+    - Kiểm soát chặt chẽ **Phép Đối ở Cặp Thực (Câu 3-4) và Cặp Luận (Câu 5-6)** trên cả 3 bình diện:
+      1. **Đối Thanh (`B <-> T` tương ứng):** Khóa cứng đảo thanh ở `2, 4, 5, 6, 7` và ưu tiên/khóa đảo thanh ở `1, 3`.
+      2. **Đối Từ loại (`N <-> N`, `V <-> V`, `A <-> A`, `O <-> O` & `DON/GHEP/LAY` × `HV/TV`).**
+      3. **Đối Ý nghĩa (Semantic Parallelism & Cấm Đồng tự đối tại cùng vị trí `1..7`).**
     """
-
-    LOCATIVE_WORDS: frozenset[str] = frozenset(
-        {"dưới", "trên", "bên", "trong", "ngoài", "giữa", "trước", "sau", "cạnh", "ven"}
-    )
 
     def __init__(
         self,
@@ -1280,7 +1522,10 @@ class DuongLuatRuleEngine:
         van_ban_dau: Optional[str] = None,
         nhap_van_cau_1: bool = True,
         tranh_tam_binh: bool = True,
+        tranh_tam_trac: bool = True,
         tranh_lac_van: bool = True,
+        strict_couplet_tone_7slots: bool = False,
+        forbid_same_slot_word_in_couplet: bool = True,
     ):
         if luat_ban_dau not in ("B", "T"):
             raise ValueError("luat_ban_dau phải là 'B' hoặc 'T'")
@@ -1293,7 +1538,10 @@ class DuongLuatRuleEngine:
         )
         self.nhap_van_cau_1: bool = nhap_van_cau_1
         self.tranh_tam_binh: bool = tranh_tam_binh
+        self.tranh_tam_trac: bool = tranh_tam_trac
         self.tranh_lac_van: bool = tranh_lac_van
+        self.strict_couplet_tone_7slots: bool = strict_couplet_tone_7slots
+        self.forbid_same_slot_word_in_couplet: bool = forbid_same_slot_word_in_couplet
 
         self.lines: dict[int, LineAnalysis] = {}
         self.used_rhyme_words: set[str] = set()
@@ -1307,6 +1555,7 @@ class DuongLuatRuleEngine:
         line_idx: int,
         cau: str,
         precomputed_bio_tags: Optional[list[str]] = None,
+        precomputed_pos_tags: Optional[list[str]] = None,
     ) -> LineAnalysis:
         if not (1 <= line_idx <= 8):
             raise ValueError("line_idx phải nằm trong 1..8")
@@ -1314,6 +1563,8 @@ class DuongLuatRuleEngine:
             cau,
             require_7_syllables=True,
             precomputed_bio_tags=precomputed_bio_tags,
+            precomputed_pos_tags=precomputed_pos_tags,
+            return_embeddings=True,
         )
         self.lines[line_idx] = analysis
 
@@ -1347,6 +1598,8 @@ class DuongLuatRuleEngine:
         tone_map: dict[int, str] = {1: "ANY", 2: x, 3: "ANY", 4: dao_thanh(x), 5: "ANY", 6: x, 7: t7}
         if self.tranh_tam_binh and tone_map[6] == "B" and tone_map[7] == "B":
             tone_map[5] = "T"
+        elif self.tranh_tam_trac and tone_map[6] == "T" and tone_map[7] == "T":
+            tone_map[5] = "B"
 
         parallel_source: Optional[LineAnalysis] = None
         if line_idx == 4 and 3 in self.lines:
@@ -1354,22 +1607,52 @@ class DuongLuatRuleEngine:
         elif line_idx == 6 and 5 in self.lines:
             parallel_source = self.lines[5]
 
-        own_rhyme_word = self.lines[line_idx].syllables[6].tieng if line_idx in self.lines else None
-        forbid_words = {w for w in self.used_rhyme_words if w != own_rhyme_word}
+        own_line = self.lines.get(line_idx)
+        own_rhyme_word = own_line.syllables[6].tieng if own_line else None
+        rhyme_forbid_words = {w for w in self.used_rhyme_words if w != own_rhyme_word}
 
         constraints: list[SlotConstraint] = []
         for pos_1based in range(1, 8):
+            forbid_set: set[str] = set(rhyme_forbid_words) if (pos_1based == 7 and co_van) else set()
+            req_bt = tone_map[pos_1based]
+            pref_bt: Optional[str] = None
+            counterpart_w: Optional[str] = None
+
+            if parallel_source is not None:
+                src_syl = parallel_source.syllables[pos_1based - 1]
+                opp_bt = dao_thanh(src_syl.bang_trac)
+                counterpart_w = src_syl.tieng
+
+                # Đối Thanh ở Câu 3-4 và 5-6:
+                # Chữ 2, 4, 5, 6, 7 luôn đảo thanh cứng B <-> T (khớp 100% nhị tứ lục phân minh & tránh tam bình/tam trắc).
+                # Chữ 1, 3 ưu tiên đảo thanh B <-> T (hoặc khóa cứng luôn nếu bật strict_couplet_tone_7slots=True).
+                if pos_1based == 5 and req_bt == "ANY":
+                    req_bt = opp_bt
+                elif pos_1based in (1, 3):
+                    if self.strict_couplet_tone_7slots:
+                        req_bt = opp_bt
+                    else:
+                        pref_bt = opp_bt
+
+                # Cấm Đồng tự đối (không cho chữ tại vị trí i của Câu 4/6 trùng mặt chữ với vị trí i của Câu 3/5)
+                own_cur_word = own_line.syllables[pos_1based - 1].tieng if own_line else None
+                if self.forbid_same_slot_word_in_couplet and counterpart_w != own_cur_word:
+                    forbid_set.add(counterpart_w)
+
             c = SlotConstraint(
                 index=pos_1based,
-                bang_trac=tone_map[pos_1based],
+                bang_trac=req_bt,
+                preferred_bang_trac=pref_bt,
                 van=(self.target_van if (pos_1based == 7 and co_van) else None),
                 forbid_van=(
                     self.target_van
                     if (pos_1based == 7 and not co_van and self.tranh_lac_van and self.target_van)
                     else None
                 ),
-                forbidden_words=(forbid_words if (pos_1based == 7 and co_van) else set()),
+                forbidden_words=forbid_set,
+                counterpart_word=counterpart_w,
             )
+
             if parallel_source is not None:
                 src_syl = parallel_source.syllables[pos_1based - 1]
                 c.pos = src_syl.pos
@@ -1378,6 +1661,7 @@ class DuongLuatRuleEngine:
                 c.morph_type = src_syl.morph_type
                 c.origin_type = src_syl.origin_type
                 c.require_tu_lay = src_syl.is_tu_lay
+
             constraints.append(c)
 
         return constraints
@@ -1385,14 +1669,19 @@ class DuongLuatRuleEngine:
     @staticmethod
     def render_charpoet_mask(constraints: list[SlotConstraint], level: int = 3) -> str:
         """
-        Biểu diễn mặt nạ 7 chữ theo phong cách Typed Mask (mở rộng từ CharPoet + 12 nhãn PhoBERT BIO):
-        - level=1: Thanh điệu B/T + Vần (vd: `[M] [T] [M] [B] [M] [T] [B:vần=a]`)
-        - level=2: Thêm biên từ `_` (vd: `[M]_[T] [M] [B] [M] [T] [B:vần=a]`)
-        - level=3: Đầy đủ Thanh + POS + Nhãn Cấu tạo/Nguồn gốc từ (`LAY_TV`, `GHEP_HV`, `DON_HV`...) cho câu Đối (4 & 6)
+        Biểu diễn mặt nạ 7 chữ theo phong cách Typed Mask (mở rộng từ CharPoet + Multi-Task PhoBERT BIO & POS):
+        - Ví dụ Câu 4 đối Câu 3: `[T~:V] [B:N:DON_TV] [B~:A:LAY_TV]_[T:A:LAY_TV] [T:V] [B:N:GHEP_HV]_[B:N:GHEP_HV:vần=an]`
+          (ký hiệu `T~`/`B~` ở chữ 1, 3 biểu thị ưu tiên đảo thanh đối xứng B <-> T).
         """
         slots: list[str] = []
         for c in constraints:
-            head = c.bang_trac if c.bang_trac in ("B", "T") else "M"
+            if c.bang_trac in ("B", "T"):
+                head = c.bang_trac
+            elif c.preferred_bang_trac in ("B", "T"):
+                head = f"{c.preferred_bang_trac}~"
+            else:
+                head = "M"
+
             attrs = [head]
             if level >= 3:
                 if c.pos != "ANY":
@@ -1417,6 +1706,7 @@ class DuongLuatRuleEngine:
     def export_multichannel_mask(constraints: list[SlotConstraint]) -> dict[str, list[Any]]:
         return {
             "tone_mask": [c.bang_trac for c in constraints],
+            "preferred_tone_mask": [c.preferred_bang_trac for c in constraints],
             "rime_mask": [c.van for c in constraints],
             "pos_mask": [c.pos for c in constraints],
             "word_bio_mask": [c.word_bio for c in constraints],
@@ -1437,17 +1727,13 @@ class DuongLuatRuleEngine:
         topic: str,
         target_line_idx: Optional[int] = None,
         mask_level: int = 3,
-        chat_format: str = "phogpt_m1",  # 'phogpt_m1' (chuẩn M1_qlora), 'phogpt_masked', hoặc 'plain'
+        chat_format: str = "phogpt_m1",
     ) -> str:
         """
         Tạo Prompt đưa vào mô hình sinh thơ:
         - `chat_format="phogpt_m1"` (MẶC ĐỊNH — khớp 100% với trọng số `PhoGPT-Poetry/M1_qlora/final_adapter`):
-          Tuyệt đối KHÔNG nhồi từ khóa luật thơ hay ký hiệu `[M:B:T]` vào text prompt (đúng quy ước Mục 4.4
-          của `02_build_instructions.ipynb`). Sử dụng Dạng B cho Câu 1 và Dạng C (`Ngữ cảnh:` chữ thường)
-          cho Câu 2..8, kết thúc tại `### Trả lời:` (không xuống dòng) để Khối 0/2 ép mặt nạ trực tiếp
-          ở tầng `Prefix-Trie Constrained Decoding` + `PhoBERT BIO/POS Reranking`.
-        - `chat_format="phogpt_masked"`: Chèn tường minh chuỗi Typed Pre-Mask vào trong `### Câu hỏi:`.
-        - `chat_format="plain"`: Dạng văn bản tiếp nối thuần cho các base CausalLM (như GPT-2).
+          0% từ khóa luật thơ bị cấm, dẫn mạch tự nhiên theo cấu trúc **Đề (1-2) -> Thực (3-4) -> Luận (5-6) -> Kết (7-8)**,
+          đặc biệt định hướng hình ảnh/ý nghĩa sóng đôi tương ứng cho **Câu 4 (đối Câu 3)** và **Câu 6 (đối Câu 5)**.
         """
         clean_topic = topic.strip()
 
@@ -1458,12 +1744,27 @@ class DuongLuatRuleEngine:
                 if target_line_idx is None or idx < target_line_idx
             ]
             if not prev_lower_lines:
-                # Khớp chính xác mẫu Dạng B lúc train M1_qlora
-                instruction = f"Hãy viết một đoạn thơ về {clean_topic}, sử dụng ngôn ngữ cô đọng và giàu hình ảnh."
+                instruction = (
+                    f"Hãy viết một đoạn thơ cổ điển về {clean_topic}, "
+                    f"sử dụng ngôn ngữ cô đọng và giàu hình ảnh."
+                )
                 return f"### Câu hỏi: {instruction}\n\n### Trả lời:"
-            # Khớp chính xác mẫu Dạng C lúc train M1_qlora
+
             context_block = "\n".join(prev_lower_lines)
-            instruction = f"Viết tiếp đoạn thơ về chủ đề {clean_topic}."
+            cur_idx = target_line_idx or (len(prev_lower_lines) + 1)
+            stage_instructions = {
+                2: f"Viết tiếp câu thơ mở rộng khung cảnh và cảm xúc về {clean_topic}.",
+                3: f"Viết tiếp câu thơ khắc họa chi tiết hình ảnh thiên nhiên, cảnh vật gắn với {clean_topic}.",
+                4: f"Viết tiếp câu thơ khắc họa một hình ảnh cảnh vật sóng đôi, cân xứng và hòa quyện ý nghĩa với câu thơ ngay trước về {clean_topic}.",
+                5: f"Viết tiếp câu thơ chuyển sang chiều sâu tâm trạng và suy tư con người về {clean_topic}.",
+                6: f"Viết tiếp câu thơ diễn tả nỗi lòng sóng đôi, tương ứng và đối chiếu ý nghĩa với câu thơ ngay trước về {clean_topic}.",
+                7: f"Viết tiếp câu thơ lắng đọng cảm xúc, mở hướng khép lại mạch thơ về {clean_topic}.",
+                8: f"Viết câu thơ cuối kết đọng trọn vẹn dư âm cảm xúc về {clean_topic}.",
+            }
+            instruction = stage_instructions.get(
+                cur_idx,
+                f"Viết tiếp đoạn thơ về chủ đề {clean_topic}.",
+            )
             return f"### Câu hỏi: {instruction}\n\nNgữ cảnh:\n{context_block}\n\n### Trả lời:"
 
         ten_luat = "Luật Bằng" if self.luat_chinh == "B" else "Luật Trắc"
@@ -1472,11 +1773,11 @@ class DuongLuatRuleEngine:
         inst_lines = [
             "Sáng tác thơ Thất ngôn bát cú Đường luật (8 câu, mỗi câu đúng 7 chữ) giàu hình ảnh, đúng niêm luật.",
             f"Chủ đề: {clean_topic}",
-            f"Quy chuẩn: {ten_luat}, gieo {van_info}. Ký hiệu mặt nạ: [B]=Bằng, [T]=Trắc, [M]=tự do, '_'=nối từ ghép/từ láy, LAY/GHEP/DON=từ láy/ghép/đơn, HV/TV=Hán-Việt/Thuần Việt.",
+            f"Quy chuẩn: {ten_luat}, gieo {van_info}. Ký hiệu mặt nạ: [B]=Bằng, [T]=Trắc, [M]=tự do, N/V/A/O=Danh/Động/Tính/Khác, LAY/GHEP/DON=láy/ghép/đơn, HV/TV=Hán-Việt/Thuần Việt.",
         ]
 
         if target_line_idx is None:
-            inst_lines.append("Hãy điền đầy đủ 8 câu thơ theo khung mặt nạ sau (mỗi dòng chỉ viết đúng 7 chữ của câu thơ):")
+            inst_lines.append("Hãy điền đầy đủ 8 câu thơ theo khung mặt nạ sau:")
             for idx, mask_str in self.get_full_poem_premask(level=mask_level).items():
                 if idx in self.lines:
                     inst_lines.append(f"Câu {idx}: {self.lines[idx].raw_text}")
@@ -1502,7 +1803,7 @@ class DuongLuatRuleEngine:
         if target_line_idx in (4, 6) and (target_line_idx - 1) in self.lines:
             prev_text = self.lines[target_line_idx - 1].raw_text
             inst_lines.append(
-                f"Yêu cầu Đối: Câu {target_line_idx} phải đối thanh, đối từ loại và đối cấu tạo từ (Đơn/Ghép/Láy, Hán-Việt/Thuần Việt) với Câu {target_line_idx - 1} ('{prev_text}')."
+                f"Yêu cầu Đối: Câu {target_line_idx} phải đối thanh (B-T), đối từ loại (N/V/A/O) và đối ý nghĩa với Câu {target_line_idx - 1} ('{prev_text}')."
             )
         inst_lines.append(f"Chỉ viết đúng 7 chữ của Câu {target_line_idx}, không giải thích hay đánh số đầu dòng.")
         instruction = "\n".join(inst_lines)
@@ -1516,36 +1817,55 @@ class DuongLuatRuleEngine:
         line_idx: int,
         cau: str,
         check_parallel_pos: bool = False,
-        allow_broad_parallel: bool = True,
+        allow_broad_parallel: bool = False,
     ) -> dict[str, Any]:
-        analysis = self.extractor.extract(cau, require_7_syllables=True)
+        """
+        Kiểm tra chi tiết 1 câu ứng viên tại vị trí `line_idx` (1..8).
+        - Mặc định `allow_broad_parallel=False`: so khớp nghiêm ngặt Từ loại `N <-> N`, `V <-> V`, `A <-> A`, `O <-> O`
+          từ `phobert-multitask-final` cho cặp Đối (Câu 3-4, 5-6).
+        """
+        analysis = self.extractor.extract(cau, require_7_syllables=True, return_embeddings=check_parallel_pos)
         constraints = self.get_line_constraints(line_idx)
         slot_errors: dict[int, list[str]] = {}
         soft_parallel_notes: dict[int, list[str]] = {}
 
         for syl_feat, rule in zip(analysis.syllables, constraints):
-            errs = rule.check_syllable(syl_feat.tieng)
-            p_notes: list[str] = []
+            # Khi kiểm tra luật cứng đơn thuần, không báo lỗi Đồng tự đối làm hỏng sửa vần MLM trừ khi bật check_parallel_pos
+            errs = []
+            p = phan_tich_tieng(syl_feat.tieng)
+            if rule.bang_trac in ("B", "T") and p["bang_trac"] != rule.bang_trac:
+                errs.append(f"sai B/T (cần {rule.bang_trac}, hiện là {p['bang_trac']})")
+            if rule.van and p["van"] != rule.van:
+                errs.append(f"lệch vần (cần '{rule.van}', hiện là '{p['van']}')")
+            if rule.forbid_van and p["van"] == rule.forbid_van:
+                errs.append(f"lạc vận (trùng vần '{rule.forbid_van}' ở câu không gieo vần)")
+            if p["tieng"] in rule.forbidden_words:
+                if rule.counterpart_word and p["tieng"] == rule.counterpart_word:
+                    if check_parallel_pos:
+                        errs.append(f"phạm Đồng tự đối ('{p['tieng']}')")
+                    else:
+                        soft_parallel_notes.setdefault(syl_feat.index, []).append(f"phạm Đồng tự đối ('{p['tieng']}')")
+                else:
+                    errs.append(f"trùng chữ vần đã dùng ('{p['tieng']}')")
 
+            p_notes: list[str] = list(soft_parallel_notes.get(syl_feat.index, []))
             if line_idx in (4, 6):
                 if rule.require_tu_lay and not syl_feat.is_tu_lay:
                     p_notes.append("thiếu đối Từ láy")
-                elif rule.pos != "ANY" and syl_feat.pos != "ANY" and syl_feat.pos != rule.pos:
-                    broad_ok = False
-                    if allow_broad_parallel:
-                        if rule.require_tu_lay and syl_feat.is_tu_lay:
-                            broad_ok = True
-                        elif {rule.pos, syl_feat.pos} <= {"V", "A"}:
-                            broad_ok = True
-                        elif syl_feat.tieng in self.LOCATIVE_WORDS and {rule.pos, syl_feat.pos} <= {"E", "N"}:
-                            broad_ok = True
+                if rule.pos in POS_BIT_MAP and syl_feat.pos in POS_BIT_MAP and syl_feat.pos != rule.pos:
+                    broad_ok = allow_broad_parallel and (
+                        (rule.require_tu_lay and syl_feat.is_tu_lay)
+                        or ({rule.pos, syl_feat.pos} <= {"V", "A"})
+                    )
                     if not broad_ok:
                         p_notes.append(f"lệch đối POS (cần {rule.pos}, hiện là {syl_feat.pos})")
 
             if p_notes:
                 soft_parallel_notes[syl_feat.index] = p_notes
                 if check_parallel_pos:
-                    errs.extend(p_notes)
+                    for note in p_notes:
+                        if note not in errs:
+                            errs.append(note)
 
             if errs:
                 slot_errors[syl_feat.index] = errs
@@ -1557,4 +1877,106 @@ class DuongLuatRuleEngine:
             "constraints": constraints,
             "slot_errors": slot_errors,
             "soft_parallel_notes": soft_parallel_notes,
+        }
+
+    def evaluate_couplet_parallelism(self, line_a_idx: int, line_b_idx: int) -> dict[str, Any]:
+        """
+        Đánh giá toàn diện Phép Đối giữa `line_a_idx` và `line_b_idx` (Câu 3 <-> 4 hoặc Câu 5 <-> 6)
+        trên đúng 3 yêu cầu của thơ Thất ngôn bát cú Đường luật:
+        1. **Đối Thanh (B <-> T tương ứng):** Tỷ lệ đối thanh ở các trục chính (2, 4, 6, 7) và trên toàn bộ 7 tiếng (1..7).
+        2. **Đối Từ loại (N / V / A / O & Cấu tạo từ):** Tỷ lệ khớp nhãn `N <-> N`, `V <-> V`, `A <-> A`, `O <-> O`.
+        3. **Đối Ý nghĩa (Semantic Parallelism):** Điểm tương đồng đối ứng vector ngữ cảnh PhoBERT & không phạm Đồng tự đối.
+        """
+        if line_a_idx not in self.lines or line_b_idx not in self.lines:
+            raise ValueError(f"Cần đăng ký đủ Câu {line_a_idx} và Câu {line_b_idx} trước khi chấm Đối.")
+
+        la = self.lines[line_a_idx]
+        lb = self.lines[line_b_idx]
+
+        key_slots = (1, 3, 5, 6)  # 0-based cho chữ 2, 4, 6, 7
+        tone_key_matches = sum(
+            1 for idx in key_slots if lb.syllables[idx].bang_trac == dao_thanh(la.syllables[idx].bang_trac)
+        )
+        tone_all_matches = sum(
+            1 for sa, sb in zip(la.syllables, lb.syllables) if sb.bang_trac == dao_thanh(sa.bang_trac)
+        )
+
+        pos_exact_matches = sum(
+            1 for sa, sb in zip(la.syllables, lb.syllables) if sa.pos == sb.pos
+        )
+        content_slots = [i for i, sa in enumerate(la.syllables) if sa.pos in ("N", "V", "A")]
+        content_pos_matches = sum(
+            1 for i in content_slots if lb.syllables[i].pos == la.syllables[i].pos
+        )
+        bio_boundary_matches = sum(
+            1 for sa, sb in zip(la.syllables, lb.syllables) if sa.word_bio == sb.word_bio
+        )
+
+        sem = compute_couplet_semantic_similarity(la, lb)
+
+        return {
+            "couplet": f"Câu {line_a_idx} <-> Câu {line_b_idx}",
+            "line_a": la.raw_text,
+            "line_b": lb.raw_text,
+            "bt_a": la.mau_bt,
+            "bt_b": lb.mau_bt,
+            "pos_a": [s.pos for s in la.syllables],
+            "pos_b": [s.pos for s in lb.syllables],
+            "bio_a": [s.special_bio for s in la.syllables],
+            "bio_b": [s.special_bio for s in lb.syllables],
+            "tone_key_2467_ratio": round(tone_key_matches / 4.0, 4),
+            "tone_all_7_ratio": round(tone_all_matches / 7.0, 4),
+            "pos_exact_7_ratio": round(pos_exact_matches / 7.0, 4),
+            "content_nva_ratio": round(content_pos_matches / max(len(content_slots), 1), 4),
+            "word_boundary_ratio": round(bio_boundary_matches / 7.0, 4),
+            "semantic_parallel_score": sem["semantic_score"],
+            "slot_semantic_cosine": sem["slot_cosine"],
+            "line_semantic_cosine": sem["line_cosine"],
+            "same_slot_word_repeats": int(sem["same_slot_repeats"]),
+        }
+
+    def validate_full_poem(self) -> dict[str, Any]:
+        """Kiểm định toàn diện cả bài Thất ngôn bát cú Đường luật (8 câu × 7 chữ)."""
+        line_reports: dict[int, dict[str, Any]] = {}
+        all_hard_ok = len(self.lines) == 8
+
+        for idx in range(1, 9):
+            if idx not in self.lines:
+                all_hard_ok = False
+                continue
+            rep = self.validate_line(idx, self.lines[idx].raw_text, check_parallel_pos=False)
+            line_reports[idx] = rep
+            if not rep["is_valid"]:
+                all_hard_ok = False
+
+        # Kiểm tra 4 cặp Niêm: (1,8), (2,3), (4,5), (6,7) cùng thanh ở chữ 2, 4, 6
+        niem_checks: dict[str, bool] = {}
+        for a, b in NIEM_PAIRS:
+            if a in self.lines and b in self.lines:
+                bt_a, bt_b = self.lines[a].mau_bt, self.lines[b].mau_bt
+                niem_checks[f"{a}-{b}"] = (bt_a[1] == bt_b[1] and bt_a[3] == bt_b[3] and bt_a[5] == bt_b[5])
+            else:
+                niem_checks[f"{a}-{b}"] = False
+
+        # Kiểm tra Độc vận & Không trùng chữ vần
+        rhyming_idxs = [i for i in ((1, 2, 4, 6, 8) if self.nhap_van_cau_1 else (2, 4, 6, 8)) if i in self.lines]
+        rhyme_words = [self.lines[i].syllables[6].tieng for i in rhyming_idxs]
+        rhyme_vans = [self.lines[i].van_cuoi for i in rhyming_idxs]
+        rhyme_ok = (len(set(rhyme_vans)) == 1) and (len(rhyme_words) == len(set(rhyme_words)))
+
+        # Đánh giá chi tiết 2 cặp câu Đối: Liên Thực (3-4) và Liên Luận (5-6)
+        couplets: dict[str, Any] = {}
+        for a, b in DOI_COUPLETS:
+            if a in self.lines and b in self.lines:
+                couplets[f"{a}-{b}"] = self.evaluate_couplet_parallelism(a, b)
+
+        return {
+            "is_strictly_valid_prosody": all_hard_ok and all(niem_checks.values()) and rhyme_ok,
+            "luat_chinh": "Luật Bằng" if self.luat_chinh == "B" else "Luật Trắc",
+            "target_van": self.target_van,
+            "rhyme_words": rhyme_words,
+            "rhyme_unique_and_matched": rhyme_ok,
+            "niem_checks": niem_checks,
+            "couplet_parallelism": couplets,
+            "line_reports": line_reports,
         }

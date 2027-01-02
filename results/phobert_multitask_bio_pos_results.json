@@ -1,0 +1,94 @@
+{
+  "experiment_name": "Multi-Task PhoBERT Token Classification: Lexical/Origin BIO (9 tags) + Poetic POS Tagging (N/V/A/O)",
+  "base_model": "vinai/phobert-base",
+  "architecture": "MultiTaskPhoBERTForTokenClassification (1 RoBERTa backbone + bio_classifier + pos_classifier)",
+  "tokenizer_class": "PhobertTokenizer (use_fast=False)",
+  "dataset": {
+    "raw_bio_file": "poems_clean_word_bio_labeled.jsonl",
+    "bio_pos_cache_file": "poems_clean_bio_pos_vncorenlp.jsonl",
+    "total_poems": 79407,
+    "split_method": "GroupShuffleSplit by poem title (0% data leakage)",
+    "train_examples": 53971,
+    "validation_examples": 9520,
+    "test_examples": 15916
+  },
+  "bio_label_list": [
+    "B-DON_HV",
+    "B-DON_TV",
+    "B-GHEP_HV",
+    "B-GHEP_TV",
+    "B-LAY_TV",
+    "I-GHEP_HV",
+    "I-GHEP_TV",
+    "I-LAY_TV",
+    "O"
+  ],
+  "pos_label_list": [
+    "A",
+    "N",
+    "O",
+    "V"
+  ],
+  "pos_label_descriptions": {
+    "N": "Danh từ (N, Np, Nc, Nu, Ny, Nb)",
+    "V": "Động từ (V, Vb, Vy)",
+    "A": "Tính từ (A, Ab)",
+    "O": "Từ loại khác / Hư từ"
+  },
+  "hyperparameters": {
+    "learning_rate": 2e-05,
+    "per_device_train_batch_size": 8,
+    "per_device_eval_batch_size": 16,
+    "num_train_epochs": 6,
+    "weight_decay": 0.1,
+    "warmup_ratio": 0.2,
+    "pos_loss_weight": 1.0,
+    "max_length": 256,
+    "fp16": true,
+    "metric_for_best_model": "0.5 * bio_f1 + 0.5 * pos_macro_f1",
+    "seed": 42
+  },
+  "drive_artifacts": {
+    "project_folder_id": "1b4bqQAkLeuzYfHGrWPZDyfKkAtvOMQuy",
+    "multitask_final_folder_id": "1xzzR3RoVttC4i6ciZg7a4CzBJ9Mu5QkQ",
+    "bio_pos_jsonl_file_id": "1qOboPZnToo8TmT921BcelVP-AP06-Hw7",
+    "colab_drive_path": "/content/drive/MyDrive/phobert_tho/phobert-multitask-final",
+    "files": {
+      "config.json": "1gkolrZ-SHo5Y4BZiUV07Bt8KrHd_Kww1",
+      "label_list.json": "1UpyWVwgIBiW0LN8Nito3Im8O4Ew8UfAJ",
+      "pos_label_list.json": "1VBqyop0p5_ZBvQ6vOSVOaLSbk4I0NI5J",
+      "tokenizer_config.json": "1GJF9F_IxR88DE4JMuwM72QXXLYUSpNZ2",
+      "added_tokens.json": "1mGIUQGIULmUvz5JUdwp1G4JTDBvQYvOZ",
+      "vocab.txt": "16BMyWqOX_iX0rxfCFm_oi-CH4EvY9C5u",
+      "bpe.codes": "1pmsdb-vXSXo5ie26jMepUhaBqYpQeMGb",
+      "model.safetensors": "1j5cNYImT5h0KUoEDPjaM_sSoo52vblG9"
+    }
+  },
+  "final_metrics": {
+    "train": {
+      "train_loss": 0.26537025218648136,
+      "train_runtime_sec": 3300.7228,
+      "epochs_completed": 6.0
+    },
+    "validation": {
+      "eval_loss": 0.12684664130210876,
+      "combined_f1": 0.9757889006815919,
+      "bio_f1": 0.9995709261033128,
+      "bio_precision": 0.999522020011178,
+      "bio_recall": 0.999619836981581,
+      "bio_accuracy": 0.999631518646566,
+      "pos_macro_f1": 0.9520068752598709,
+      "pos_accuracy": 0.9547120308155117
+    },
+    "test": {
+      "eval_loss": 0.1265541911125183,
+      "combined_f1": 0.9759893109737781,
+      "bio_f1": 0.9995612742319465,
+      "bio_precision": 0.9994910231907518,
+      "bio_recall": 0.9996315351492793,
+      "bio_accuracy": 0.9996200614820637,
+      "pos_macro_f1": 0.9524173477156095,
+      "pos_accuracy": 0.9550440479839285
+    }
+  }
+}
